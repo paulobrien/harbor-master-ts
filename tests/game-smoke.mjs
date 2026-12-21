@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 const temp = await mkdtemp(join(tmpdir(), 'harbor-game-test-'));
 try {
   const outfile = join(temp, 'game.cjs');
-  let source = await readFile('src/game.ts', 'utf8');
+  let source = (await readFile('src/game.ts', 'utf8')).replace(/\r\n/g, '\n');
   const marker = '  reset();\n  render();\n  return {';
   assert.ok(source.includes(marker), 'game test seam exists');
   source = source.replace(marker, `  reset();\n  render();\n  (globalThis as any).__smoke = {stopSpawns:()=>{pressure={...pressure,phase:0,threshold:1e9,spawnElapsed:-999999}},pushShip:(ship:any)=>ships.push(ship),getShips:()=>ships,getElapsed:()=>elapsed};\n  return {`);
