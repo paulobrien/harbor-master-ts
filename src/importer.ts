@@ -1,11 +1,11 @@
-import { unzipSync } from 'fflate';
-import { decodeApplePngBlob, loadImage } from './png';
+import { Unzip, UnzipInflate, UnzipPassThrough, type UnzipFile } from 'fflate';
+import { decodeApplePngBlob, loadImage, type TextureSource } from './png';
 
 export const ASSET_BUNDLE_VERSION = 1;
 
 export interface GameAssets {
-  background: HTMLImageElement;
-  sprites: HTMLImageElement;
+  background: TextureSource;
+  sprites: TextureSource;
   music: Blob;
   sounds: Record<string, Blob>;
   levelText: string;
@@ -62,18 +62,150 @@ export async function hydrateAssetBundle(bundle: StoredAssetBundle): Promise<Gam
   };
 }
 
-/** Read an original Harbor Master HD IPA entirely on this device. */
-export async function importIpa(file: File): Promise<ImportedGame> {
-  if (file.size > 120 * 1024 * 1024) throw new Error('This file is too large to be a supported game IPA.');
+const MiB = 1024 * 1024;
+const MAX_IPA_BYTES = 120 * MiB;
+const MAX_TOTAL_UNCOMPRESSED_BYTES = 64 * MiB;
+const MAX_CAF_ENTRIES = 64;
+const MAX_CAF_BYTES = 4 * MiB;
+const STREAM_CHUNK_BYTES = 4 * 1024;
+
+const REQUIRED_ASSET_LIMITS: ReadonlyArray<readonly [name: string, suffix: string, maxBytes: number]> = [
+  ['hmhd0001-texture.png', '/hmhd0001-texture.png', 16 * MiB],
+  ['spritesTexture.png', '/spritestexture.png', 16 * MiB],
+  ['hmhd0001.lvl', '/hmhd0001.lvl', 1 * MiB],
+  ['HarborMasterSeagulls.mp3', '/harbormasterseagulls.mp3', 16 * MiB],
+];
+
+class ImportLimitError extends Error {}
+
+function hasZipEocd(bytes: Uint8Array): boolean {
+  if (bytes.length < 22) return false;
+  const minOffset = Math.max(0, bytes.length - 65557);
+  for (let i = bytes.length - 22; i >= minOffset; i--) {
+    if (bytes[i] === 0x50 && bytes[i + 1] === 0x4b && bytes[i + 2] === 0x05 && bytes[i + 3] === 0x06) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function concatChunks(chunks: Uint8Array[], totalBytes: number): Uint8Array {
+  if (chunks.length === 1 && chunks[0].byteLength === totalBytes) return chunks[0];
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
+function extractIpaEntries(archiveBytes: Uint8Array): Record<string, Uint8Array> {
+  if (!hasZipEocd(archiveBytes)) throw new Error('Invalid ZIP archive');
+
+  const files: Record<string, Uint8Array> = {};
+  const matchedRequired = new Set<string>();
+  let cafCount = 0;
+  let totalUncompressedBytes = 0;
+  let pendingEntries = 0;
+  let abortError: Error | undefined;
+
+  const fail = (error: Error): never => {
+    abortError ??= error;
+    throw abortError;
+  };
+
+  const unzipper = new Unzip((entry: UnzipFile) => {
+    if (abortError) return;
+    const lower = entry.name.toLowerCase();
+    if (!lower.startsWith('payload/')) return;
+
+    let entryLimit = 0;
+    const required = REQUIRED_ASSET_LIMITS.find(([, suffix]) => lower.endsWith(suffix));
+    if (required) {
+      const [canonicalName, , maxBytes] = required;
+      if (matchedRequired.has(canonicalName)) {
+        fail(new ImportLimitError(`This IPA contains duplicate ${canonicalName} entries.`));
+      }
+      matchedRequired.add(canonicalName);
+      entryLimit = maxBytes;
+    } else if (lower.endsWith('.caf')) {
+      if (cafCount >= MAX_CAF_ENTRIES) {
+        fail(new ImportLimitError(`This IPA contains too many sound files (maximum ${MAX_CAF_ENTRIES}).`));
+      }
+      cafCount++;
+      entryLimit = MAX_CAF_BYTES;
+    } else {
+      return;
+    }
+
+    if (typeof entry.originalSize === 'number') {
+      if (entry.originalSize > entryLimit) {
+        fail(new ImportLimitError(`The archive entry ${entry.name} exceeds the maximum allowed size.`));
+      }
+      if (totalUncompressedBytes + entry.originalSize > MAX_TOTAL_UNCOMPRESSED_BYTES) {
+        fail(new ImportLimitError('This IPA exceeds the maximum allowed uncompressed size.'));
+      }
+    }
+
+    const chunks: Uint8Array[] = [];
+    let entryBytes = 0;
+    let finished = false;
+    pendingEntries++;
+
+    entry.ondata = (err, chunk, final) => {
+      if (err) {
+        fail(err);
+      }
+      if (abortError) {
+        entry.terminate();
+        throw abortError;
+      }
+      if (chunk && chunk.byteLength > 0) {
+        entryBytes += chunk.byteLength;
+        totalUncompressedBytes += chunk.byteLength;
+        if (entryBytes > entryLimit) {
+          entry.terminate();
+          fail(new ImportLimitError(`The archive entry ${entry.name} exceeds the maximum allowed size.`));
+        }
+        if (totalUncompressedBytes > MAX_TOTAL_UNCOMPRESSED_BYTES) {
+          entry.terminate();
+          fail(new ImportLimitError('This IPA exceeds the maximum allowed uncompressed size.'));
+        }
+        chunks.push(chunk);
+      }
+      if (final && !finished) {
+        finished = true;
+        pendingEntries--;
+        files[entry.name] = concatChunks(chunks, entryBytes);
+      }
+    };
+
+    entry.start();
+  });
+
+  unzipper.register(UnzipPassThrough);
+  unzipper.register(UnzipInflate);
+
+  for (let offset = 0; offset < archiveBytes.length; offset += STREAM_CHUNK_BYTES) {
+    const end = Math.min(offset + STREAM_CHUNK_BYTES, archiveBytes.length);
+    unzipper.push(archiveBytes.subarray(offset, end), end === archiveBytes.length);
+    if (abortError) throw abortError;
+  }
+
+  if (abortError) throw abortError;
+  if (pendingEntries !== 0) throw new Error('Truncated ZIP archive');
+  return files;
+}
+
+/** Read an original Harbor Master HD IPA entirely on this device and return both hydrated assets and a storable bundle. */
+export async function importIpaWithBundle(file: File): Promise<ImportedGame> {
+  if (file.size > MAX_IPA_BYTES) throw new Error('This file is too large to be a supported game IPA.');
   let files: Record<string, Uint8Array>;
   try {
-    files = unzipSync(new Uint8Array(await file.arrayBuffer()), {
-      filter: entry => {
-        const n = entry.name.toLowerCase();
-        return n.startsWith('payload/') && (n.endsWith('/hmhd0001-texture.png') || n.endsWith('/spritestexture.png') || n.endsWith('/hmhd0001.lvl') || n.endsWith('/harbormasterseagulls.mp3') || n.endsWith('.caf'));
-      },
-    });
+    files = extractIpaEntries(new Uint8Array(await file.arrayBuffer()));
   } catch (error) {
+    if (error instanceof ImportLimitError) throw error;
     throw new Error('Could not open this IPA. Please select the original Harbor Master HD IPA.', { cause: error });
   }
   const find = (name: string): Uint8Array => {
@@ -108,6 +240,11 @@ export async function importIpa(file: File): Promise<ImportedGame> {
   };
   const assets = await hydrateAssetBundle(bundle);
   return { assets, bundle };
+}
+
+/** Read an original Harbor Master HD IPA entirely on this device. */
+export async function importIpa(file: File): Promise<GameAssets> {
+  return (await importIpaWithBundle(file)).assets;
 }
 
 /** Convert the game's uncompressed Core Audio files to WAV for browser playback. */

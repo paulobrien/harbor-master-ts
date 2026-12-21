@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const temp = await mkdtemp(join(tmpdir(), 'harbor-traversal-'));
 try {
-  let source = await readFile('src/game.ts', 'utf8');
+  let source = (await readFile('src/game.ts', 'utf8')).replace(/\r\n/g, '\n');
   const marker = '  reset();\n  render();\n  return {';
   assert.ok(source.includes(marker), 'simulation test hook exists');
   source = source.replace(marker, `  reset();\n  render();\n  (globalThis as any).__movement = {update, stopSpawns:()=>{pressure={...pressure,phase:0,threshold:1e9,spawnElapsed:-999999}}, getShips:()=>ships, pushShip:(s:any)=>ships.push(s)};\n  return {`);

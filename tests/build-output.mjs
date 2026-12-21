@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { strToU8, zipSync } from 'fflate';
 import { copyPublic } from '../tools/copy-public.mjs';
 import { includeGameBundle } from '../tools/include-game-bundle.mjs';
 
-const root = await mkdtemp(join(tmpdir(), 'harbor-build-output-'));
+// Keep Vite's fixture and config on the same drive on Windows CI.
+const root = await mkdtemp(resolve('.harbor-build-output-'));
 try {
   await mkdir(join(root, 'public', 'game'), { recursive: true });
   await writeFile(join(root, 'index.html'), '<script type="module" src="/main.js"></script>');

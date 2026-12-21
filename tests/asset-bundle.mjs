@@ -165,7 +165,7 @@ try {
   ]);
 
   const { decodeApplePngBlob, loadImage } = await import(pathToFileURL(pngOut).href);
-  const { ASSET_BUNDLE_VERSION, hydrateAssetBundle, importIpa, isValidStoredAssetBundle } = await import(pathToFileURL(importerOut).href);
+  const { ASSET_BUNDLE_VERSION, hydrateAssetBundle, importIpaWithBundle, isValidStoredAssetBundle } = await import(pathToFileURL(importerOut).href);
   const { ASSET_BUNDLE_KEY, SOURCE_ARCHIVE_KEY, deleteStoredBundle, readStoredAssets, storeAssetBundle } = await import(pathToFileURL(storeOut).href);
 
   let canvasCreations = 0;
@@ -216,7 +216,7 @@ try {
     [`${root}horn.caf`]: syntheticCaf(),
   });
   const ipaFile = new File([zipBytes], 'harbor-hd-assets.zip', { type: 'application/zip' });
-  const imported = await importIpa(ipaFile);
+  const imported = await importIpaWithBundle(ipaFile);
   assert.equal(imported.bundle.version, ASSET_BUNDLE_VERSION, 'bundle uses current schema version');
   assert.equal(isValidStoredAssetBundle(imported.bundle), true, 'imported bundle passes validation');
   assert.ok(imported.bundle.background instanceof Blob && imported.bundle.sprites instanceof Blob);
@@ -294,7 +294,7 @@ try {
   assert.equal(fakeIdb.stores.get('files').has(ASSET_BUNDLE_KEY), false, 'invalid bundle is discarded from IndexedDB');
   assert.equal(fakeIdb.stores.get('files').get(SOURCE_ARCHIVE_KEY), ipaFile, 'hd-ipa remains in IndexedDB after invalid bundle cleanup');
 
-  const migrated = await importIpa(mismatchRead.source);
+  const migrated = await importIpaWithBundle(mismatchRead.source);
   await storeAssetBundle(migrated.bundle);
   const postMigrationRead = await readStoredAssets();
   assert.equal(postMigrationRead.bundle?.version, ASSET_BUNDLE_VERSION, 'rebuilt bundle uses current schema version');
@@ -306,7 +306,7 @@ try {
   await deleteStoredBundle();
   assert.equal(fakeIdb.stores.get('files').has(ASSET_BUNDLE_KEY), false, 'unreadable bundle is removed');
   assert.equal(fakeIdb.stores.get('files').get(SOURCE_ARCHIVE_KEY), ipaFile, 'hd-ipa survives unreadable bundle cleanup');
-  const recovered = await importIpa(postMigrationRead.source);
+  const recovered = await importIpaWithBundle(postMigrationRead.source);
   await storeAssetBundle(recovered.bundle);
   const postRecoveryRead = await readStoredAssets();
   assert.ok(postRecoveryRead.bundle, 'rebuilt bundle is valid after offline recovery');
