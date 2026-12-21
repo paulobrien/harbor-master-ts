@@ -121,7 +121,7 @@ button{font:inherit;cursor:pointer;border:0}
 .bar-actions{gap:0}
 .icon-button{width:40px;height:44px}
 }
-@media(max-width:360px){.game-name{display:none}
+@media(max-width:390px){.game-name{display:none}
 .icon-button{width:38px}
 .score strong{font-size:16px}
 }
