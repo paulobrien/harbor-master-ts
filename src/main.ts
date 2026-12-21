@@ -130,11 +130,16 @@ function publishReadyAssets(loaded: GameAssets): number {
   return committedLoadId;
 }
 
-function persistBundleInBackground(bundle: StoredAssetBundle, loadId: number, commitId: number): void {
+function persistBundleInBackground(
+  bundle: StoredAssetBundle,
+  sourceArchive: File | undefined,
+  loadId: number,
+  commitId: number,
+): void {
   pendingStorageWrite = pendingStorageWrite.then(async () => {
     if (commitId !== committedLoadId) return;
     try {
-      await storeAssetBundle(bundle);
+      await storeAssetBundle(bundle, sourceArchive);
     } catch {
       if (loadId === uiLoadId && commitId === committedLoadId) {
         setStatus(STORAGE_WARNING);
@@ -150,19 +155,19 @@ function syncMute() {
   if (soundtrack) soundtrack.muted = muted;
 }
 
-async function loadStoredBundle(bundle: StoredAssetBundle): Promise<boolean> {
+async function loadStoredBundle(bundle: StoredAssetBundle): Promise<'loaded' | 'failed' | 'superseded'> {
   const loadId = ++uiLoadId;
   setStatus('Getting the harbor ready…');
   setLoadControlsDisabled(true);
   try {
     const loaded = await hydrateAssetBundle(bundle);
     saveLevelForAssets(loaded.levelText);
-    if (loadId !== uiLoadId) return false;
+    if (loadId !== uiLoadId) return 'superseded';
     publishReadyAssets(loaded);
-    return true;
+    return 'loaded';
   } catch {
-    void deleteStoredBundle().catch(() => {});
-    return false;
+    await deleteStoredBundle().catch(() => {});
+    return loadId !== uiLoadId ? 'superseded' : 'failed';
   } finally {
     if (loadId === uiLoadId) {
       setLoadControlsDisabled(false);
@@ -170,7 +175,7 @@ async function loadStoredBundle(bundle: StoredAssetBundle): Promise<boolean> {
   }
 }
 
-async function load(file: File, shouldStore: boolean): Promise<boolean> {
+async function load(file: File, shouldStore: boolean, storeSource = shouldStore): Promise<boolean> {
   const loadId = ++uiLoadId;
   setStatus('Getting the harbor ready…');
   setLoadControlsDisabled(true);
@@ -181,7 +186,7 @@ async function load(file: File, shouldStore: boolean): Promise<boolean> {
     if (loadId !== uiLoadId) return false;
     const commitId = publishReadyAssets(loaded);
     if (shouldStore) {
-      persistBundleInBackground(bundle, loadId, commitId);
+      persistBundleInBackground(bundle, storeSource ? file : undefined, loadId, commitId);
     }
     return true;
   } catch (error) {
@@ -377,14 +382,25 @@ install.addEventListener('click', async () => {
 window.addEventListener('appinstalled', () => { install.hidden = true; installPrompt = undefined; });
 if ('serviceWorker' in navigator) window.addEventListener('load', () => { void navigator.serviceWorker.register('./sw.js').catch(() => {}); });
 async function prepareGame(): Promise<void> {
+  let expectedLoadId = uiLoadId;
   choose.hidden = true;
   setStatus('Getting the harbor ready…');
   try {
     const stored = await readStoredAssets().catch(() => undefined);
-    if (stored?.bundle && await loadStoredBundle(stored.bundle)) return;
-    if (stored?.legacy && await load(stored.legacy, true)) return;
+    if (uiLoadId !== expectedLoadId) return;
+    if (stored?.bundle) {
+      const result = await loadStoredBundle(stored.bundle);
+      if (result === 'loaded' || result === 'superseded') return;
+      expectedLoadId = uiLoadId;
+    }
+    if (stored?.source) {
+      if (await load(stored.source, true, false)) return;
+      if (uiLoadId !== expectedLoadId + 1) return;
+      expectedLoadId = uiLoadId;
+    }
     const bundle = await fetchBundledGame();
-    await load(bundle, true);
+    if (uiLoadId !== expectedLoadId) return;
+    await load(bundle, true, true);
   } catch {
     if (assets) return;
     choose.hidden = false;

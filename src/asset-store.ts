@@ -3,11 +3,11 @@ import { isValidStoredAssetBundle, type StoredAssetBundle } from './importer';
 export const ASSET_DB_NAME = 'harbor-master-standalone';
 export const ASSET_STORE_NAME = 'files';
 export const ASSET_BUNDLE_KEY = 'hd-assets';
-export const LEGACY_IPA_KEY = 'hd-ipa';
+export const SOURCE_ARCHIVE_KEY = 'hd-ipa';
 
 export interface StoredAssetsLookup {
   bundle?: StoredAssetBundle;
-  legacy?: File;
+  source?: File;
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -24,21 +24,22 @@ function openDb(): Promise<IDBDatabase> {
 }
 
 /**
- * Read the versioned pre-extracted bundle and any legacy raw archive in a single
- * read-only transaction. Invalid or outdated bundle records are discarded.
+ * Read the versioned pre-extracted bundle and the recoverable source archive
+ * in a single read-only transaction. Invalid or outdated bundle records are
+ * discarded while preserving the source archive for offline recovery.
  */
 export async function readStoredAssets(): Promise<StoredAssetsLookup> {
   const db = await openDb();
   let rawBundle: unknown;
-  let rawLegacy: unknown;
+  let rawSource: unknown;
   try {
     await new Promise<void>((resolve, reject) => {
       const transaction = db.transaction(ASSET_STORE_NAME, 'readonly');
       const store = transaction.objectStore(ASSET_STORE_NAME);
       const bundleReq = store.get(ASSET_BUNDLE_KEY);
-      const legacyReq = store.get(LEGACY_IPA_KEY);
+      const sourceReq = store.get(SOURCE_ARCHIVE_KEY);
       bundleReq.onsuccess = () => { rawBundle = bundleReq.result; };
-      legacyReq.onsuccess = () => { rawLegacy = legacyReq.result; };
+      sourceReq.onsuccess = () => { rawSource = sourceReq.result; };
       transaction.oncomplete = () => resolve();
       transaction.onerror = () => reject(transaction.error);
       transaction.onabort = () => reject(transaction.error);
@@ -52,21 +53,21 @@ export async function readStoredAssets(): Promise<StoredAssetsLookup> {
     if (isValidStoredAssetBundle(rawBundle)) {
       bundle = rawBundle;
     } else {
-      void deleteStoredBundle().catch(() => {});
+      await deleteStoredBundle().catch(() => {});
     }
   }
-  const legacy = rawLegacy instanceof Blob
-    ? (rawLegacy instanceof File ? rawLegacy : new File([rawLegacy], 'harbor-hd-assets.zip', { type: 'application/zip' }))
+  const source = rawSource instanceof Blob
+    ? (rawSource instanceof File ? rawSource : new File([rawSource], 'harbor-hd-assets.zip', { type: 'application/zip' }))
     : undefined;
-  return { bundle, legacy };
+  return { bundle, source };
 }
 
 /**
- * Write the full pre-extracted bundle and remove any legacy raw archive in a
- * single IndexedDB transaction so a crash or quota error never leaves partial
- * data or deletes the previous archive before the new write commits.
+ * Write the full pre-extracted bundle (and optionally update the recoverable
+ * source archive) in a single IndexedDB transaction so a crash or quota error
+ * never leaves partial data or corrupts the previously stored archive.
  */
-export async function storeAssetBundle(bundle: StoredAssetBundle): Promise<void> {
+export async function storeAssetBundle(bundle: StoredAssetBundle, sourceArchive?: File): Promise<void> {
   if (!isValidStoredAssetBundle(bundle)) {
     throw new Error('Cannot store an invalid asset bundle.');
   }
@@ -76,7 +77,9 @@ export async function storeAssetBundle(bundle: StoredAssetBundle): Promise<void>
       const transaction = db.transaction(ASSET_STORE_NAME, 'readwrite');
       const store = transaction.objectStore(ASSET_STORE_NAME);
       store.put(bundle, ASSET_BUNDLE_KEY);
-      store.delete(LEGACY_IPA_KEY);
+      if (sourceArchive !== undefined) {
+        store.put(sourceArchive, SOURCE_ARCHIVE_KEY);
+      }
       transaction.oncomplete = () => resolve();
       transaction.onerror = () => reject(transaction.error);
       transaction.onabort = () => reject(transaction.error);
@@ -86,7 +89,7 @@ export async function storeAssetBundle(bundle: StoredAssetBundle): Promise<void>
   }
 }
 
-/** Discard a corrupt or invalid pre-extracted bundle record. */
+/** Discard a corrupt or invalid pre-extracted bundle record while keeping the source archive intact. */
 export async function deleteStoredBundle(): Promise<void> {
   const db = await openDb();
   try {

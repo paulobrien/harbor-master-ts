@@ -166,9 +166,10 @@ try {
 
   const { decodeApplePngBlob, loadImage } = await import(pathToFileURL(pngOut).href);
   const { ASSET_BUNDLE_VERSION, hydrateAssetBundle, importIpa, isValidStoredAssetBundle } = await import(pathToFileURL(importerOut).href);
-  const { ASSET_BUNDLE_KEY, LEGACY_IPA_KEY, readStoredAssets, storeAssetBundle } = await import(pathToFileURL(storeOut).href);
+  const { ASSET_BUNDLE_KEY, SOURCE_ARCHIVE_KEY, deleteStoredBundle, readStoredAssets, storeAssetBundle } = await import(pathToFileURL(storeOut).href);
 
   let canvasCreations = 0;
+  let failNextImageLoad = false;
   const revokedUrls = [];
   let urlCounter = 0;
   globalThis.URL.createObjectURL = () => `blob:test-${++urlCounter}`;
@@ -177,7 +178,14 @@ try {
   globalThis.Image = class {
     set src(value) {
       this._src = value;
-      queueMicrotask(() => this.onload?.());
+      queueMicrotask(() => {
+        if (failNextImageLoad) {
+          failNextImageLoad = false;
+          this.onerror?.(new Error('Simulated corrupt image'));
+        } else {
+          this.onload?.();
+        }
+      });
     }
   };
   globalThis.document = {
@@ -224,25 +232,33 @@ try {
   assert.equal(isValidStoredAssetBundle({ ...imported.bundle, sounds: [] }), false);
   assert.equal(isValidStoredAssetBundle({ ...imported.bundle, sounds: { bad: 'not-a-blob' } }), false);
 
-  // 4. Returning hydration skips canvas/PNG decoding and runs in < 10 ms JS CPU time
+  // 4. Legacy hd-ipa migration stores versioned bundle in one transaction while preserving hd-ipa
   const fakeIdb = createFakeIndexedDb();
   globalThis.indexedDB = fakeIdb.indexedDB;
 
-  // Seed legacy hd-ipa first, then store new bundle in one atomic transaction
-  fakeIdb.stores.set('files', new Map([[LEGACY_IPA_KEY, ipaFile]]));
+  fakeIdb.stores.set('files', new Map([[SOURCE_ARCHIVE_KEY, ipaFile]]));
   const legacyRead = await readStoredAssets();
   assert.equal(legacyRead.bundle, undefined);
-  assert.equal(legacyRead.legacy, ipaFile, 'legacy hd-ipa is detected on upgrade');
+  assert.equal(legacyRead.source, ipaFile, 'legacy hd-ipa is detected on upgrade');
 
   const txBefore = fakeIdb.readwriteTransactions;
   await storeAssetBundle(imported.bundle);
-  assert.equal(fakeIdb.readwriteTransactions - txBefore, 1, 'storeAssetBundle commits bundle and deletes legacy key in one transaction');
-  assert.equal(fakeIdb.stores.get('files').has(LEGACY_IPA_KEY), false, 'legacy hd-ipa is deleted after bundle commits');
+  assert.equal(fakeIdb.readwriteTransactions - txBefore, 1, 'storeAssetBundle commits bundle in one transaction');
+  assert.equal(fakeIdb.stores.get('files').get(SOURCE_ARCHIVE_KEY), ipaFile, 'hd-ipa is preserved as recoverable source after bundle commits');
   assert.equal(fakeIdb.stores.get('files').has(ASSET_BUNDLE_KEY), true, 'versioned hd-assets is stored');
+
+  // Fresh import atomically writes both hd-assets and hd-ipa in one transaction
+  fakeIdb.stores.set('files', new Map());
+  const txImportBefore = fakeIdb.readwriteTransactions;
+  await storeAssetBundle(imported.bundle, ipaFile);
+  assert.equal(fakeIdb.readwriteTransactions - txImportBefore, 1, 'fresh import writes bundle and source archive in one transaction');
+  assert.equal(fakeIdb.stores.get('files').get(SOURCE_ARCHIVE_KEY), ipaFile, 'fresh import stores recoverable hd-ipa');
+  assert.equal(fakeIdb.stores.get('files').has(ASSET_BUNDLE_KEY), true, 'fresh import stores versioned hd-assets');
 
   // Returning visit regression check: hydrate without calling importIpa or canvas decoding
   const returningRead = await readStoredAssets();
   assert.ok(returningRead.bundle, 'returning read finds valid versioned bundle');
+  assert.equal(returningRead.source, ipaFile, 'returning read retains recoverable hd-ipa');
   const canvasBefore = canvasCreations;
   const returningImportGuard = () => { throw new Error('importIpa must not be called on returning load'); };
   const samples = [];
@@ -260,25 +276,43 @@ try {
   assert.equal(canvasCreations, canvasBefore, 'returning hydration never decodes Apple PNGs via canvas');
   assert.ok(medianMs < 10, `expected returning hydration median < 10 ms, got ${medianMs.toFixed(3)} ms`);
 
-  // 5. Quota failure rolls back atomically and preserves legacy hd-ipa
-  fakeIdb.stores.set('files', new Map([[LEGACY_IPA_KEY, ipaFile]]));
+  // 5. Quota failure rolls back atomically and preserves previous hd-ipa
+  fakeIdb.stores.set('files', new Map([[SOURCE_ARCHIVE_KEY, ipaFile]]));
   fakeIdb.setFailNextReadWrite(true);
-  await assert.rejects(storeAssetBundle(imported.bundle));
-  assert.equal(fakeIdb.stores.get('files').has(LEGACY_IPA_KEY), true, 'failed transaction preserves legacy hd-ipa');
+  await assert.rejects(storeAssetBundle(imported.bundle, ipaFile));
+  assert.equal(fakeIdb.stores.get('files').get(SOURCE_ARCHIVE_KEY), ipaFile, 'failed transaction preserves existing hd-ipa');
   assert.equal(fakeIdb.stores.get('files').has(ASSET_BUNDLE_KEY), false, 'failed transaction leaves no partial hd-assets');
 
-  // 6. Invalid/outdated stored bundle is discarded and falls back to legacy hd-ipa
+  // 6. Schema version mismatch discards stale hd-assets while preserving hd-ipa for offline migration
   fakeIdb.stores.set('files', new Map([
     [ASSET_BUNDLE_KEY, { version: 999, levelText: 'stale' }],
-    [LEGACY_IPA_KEY, ipaFile],
+    [SOURCE_ARCHIVE_KEY, ipaFile],
   ]));
-  const fallbackRead = await readStoredAssets();
-  assert.equal(fallbackRead.bundle, undefined, 'outdated schema bundle is rejected');
-  assert.equal(fallbackRead.legacy, ipaFile, 'falls back to legacy hd-ipa when bundle is invalid');
-  await new Promise(resolveTick => setTimeout(resolveTick, 10));
+  const mismatchRead = await readStoredAssets();
+  assert.equal(mismatchRead.bundle, undefined, 'outdated schema bundle is rejected');
+  assert.equal(mismatchRead.source, ipaFile, 'preserves hd-ipa for offline recovery when bundle schema mismatches');
   assert.equal(fakeIdb.stores.get('files').has(ASSET_BUNDLE_KEY), false, 'invalid bundle is discarded from IndexedDB');
+  assert.equal(fakeIdb.stores.get('files').get(SOURCE_ARCHIVE_KEY), ipaFile, 'hd-ipa remains in IndexedDB after invalid bundle cleanup');
 
-  console.log(`PASS: versioned asset bundle storage, legacy migration, and returning hydration (${medianMs.toFixed(3)} ms median)`);
+  const migrated = await importIpa(mismatchRead.source);
+  await storeAssetBundle(migrated.bundle);
+  const postMigrationRead = await readStoredAssets();
+  assert.equal(postMigrationRead.bundle?.version, ASSET_BUNDLE_VERSION, 'rebuilt bundle uses current schema version');
+  assert.equal(postMigrationRead.source, ipaFile, 'hd-ipa remains preserved after version migration');
+
+  // 7. Unreadable cached image discards only hd-assets and recovers offline from hd-ipa
+  failNextImageLoad = true;
+  await assert.rejects(hydrateAssetBundle(postMigrationRead.bundle), /Could not read game artwork/);
+  await deleteStoredBundle();
+  assert.equal(fakeIdb.stores.get('files').has(ASSET_BUNDLE_KEY), false, 'unreadable bundle is removed');
+  assert.equal(fakeIdb.stores.get('files').get(SOURCE_ARCHIVE_KEY), ipaFile, 'hd-ipa survives unreadable bundle cleanup');
+  const recovered = await importIpa(postMigrationRead.source);
+  await storeAssetBundle(recovered.bundle);
+  const postRecoveryRead = await readStoredAssets();
+  assert.ok(postRecoveryRead.bundle, 'rebuilt bundle is valid after offline recovery');
+  assert.equal(postRecoveryRead.source, ipaFile, 'hd-ipa remains intact after offline recovery');
+
+  console.log(`PASS: versioned asset bundle storage, recoverable source retention, and offline recovery (${medianMs.toFixed(3)} ms median)`);
 } finally {
   await rm(temp, { recursive: true, force: true });
 }

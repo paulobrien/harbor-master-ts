@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import { syntheticGame } from './fixtures';
 
 async function readIdbKeys(page: import('@playwright/test').Page) {
-  return page.evaluate(() => new Promise<{ bundle: unknown; legacy: unknown }>((resolve, reject) => {
+  return page.evaluate(() => new Promise<{ bundle: unknown; source: boolean }>((resolve, reject) => {
     const req = indexedDB.open('harbor-master-standalone', 1);
     req.onupgradeneeded = () => {
       if (!req.result.objectStoreNames.contains('files')) {
@@ -15,7 +15,7 @@ async function readIdbKeys(page: import('@playwright/test').Page) {
       const tx = db.transaction('files', 'readonly');
       const store = tx.objectStore('files');
       const bundleReq = store.get('hd-assets');
-      const legacyReq = store.get('hd-ipa');
+      const sourceReq = store.get('hd-ipa');
       tx.oncomplete = () => {
         const b = bundleReq.result;
         resolve({
@@ -27,7 +27,7 @@ async function readIdbKeys(page: import('@playwright/test').Page) {
             hasMusic: b.music instanceof Blob && b.music.size > 0,
             hasSounds: typeof b.sounds === 'object' && b.sounds !== null,
           } : null,
-          legacy: legacyReq.result instanceof Blob,
+          source: sourceReq.result instanceof Blob && sourceReq.result.size > 0,
         });
         db.close();
       };
@@ -52,7 +52,7 @@ test('returning visit hydrates from versioned IndexedDB bundle without re-extrac
       hasMusic: true,
       hasSounds: true,
     },
-    legacy: false,
+    source: true,
   });
 
   // Unroute network bundle and instrument Blob.prototype.arrayBuffer to verify
@@ -135,11 +135,11 @@ test('initial load unlocks Play before the background IndexedDB write completes'
   await page.evaluate(() => (window as unknown as { __releaseIdbWrite: () => void }).__releaseIdbWrite());
   await expect.poll(() => readIdbKeys(page)).toMatchObject({
     bundle: { version: 1, hasLevelText: true },
-    legacy: false,
+    source: true,
   });
 });
 
-test('legacy hd-ipa record migrates automatically to versioned bundle and removes hd-ipa', async ({ page }) => {
+test('legacy hd-ipa record migrates automatically to versioned bundle while retaining hd-ipa', async ({ page }) => {
   await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({ status: 404 }));
   await page.goto('/');
   await expect(page.getByRole('button', { name: /Add game files/ })).toBeVisible();
@@ -175,14 +175,140 @@ test('legacy hd-ipa record migrates automatically to versioned bundle and remove
       hasMusic: true,
       hasSounds: true,
     },
-    legacy: false,
+    source: true,
   });
 
   await page.getByRole('button', { name: /Play Treasure Island/ }).click();
   await expect(page.getByLabel('Treasure Island harbor game')).toBeVisible();
 });
 
-test('invalid stored bundle schema is discarded and falls back to fetching game files', async ({ page }) => {
+test('user-imported IPA recovers offline after a bundle schema version mismatch', async ({ page, context }) => {
+  await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({ status: 404 }));
+  await page.goto('/');
+  const addFiles = page.getByRole('button', { name: /Add game files/ });
+  await expect(addFiles).toBeVisible();
+
+  const chooser = page.waitForEvent('filechooser');
+  await addFiles.click();
+  await (await chooser).setFiles({ name: 'player-owned.ipa', mimeType: 'application/zip', buffer: syntheticGame() });
+  await expect(page.getByRole('button', { name: /Play Treasure Island/ })).toBeVisible();
+
+  await expect.poll(() => readIdbKeys(page)).toEqual({
+    bundle: {
+      version: 1,
+      hasLevelText: true,
+      hasBackground: true,
+      hasSprites: true,
+      hasMusic: true,
+      hasSounds: true,
+    },
+    source: true,
+  });
+
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true);
+
+  // Simulate a future/incompatible bundle schema version while offline.
+  await page.evaluate(() => new Promise<void>((resolve, reject) => {
+    const req = indexedDB.open('harbor-master-standalone', 1);
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction('files', 'readwrite');
+      tx.objectStore('files').put({ version: 999, levelText: 'incompatible-schema' }, 'hd-assets');
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+    };
+  }));
+
+  await page.unroute('**/game/harbor-hd-assets.zip');
+  await context.setOffline(true);
+  await page.reload();
+
+  await expect(page.getByRole('button', { name: /Play Treasure Island/ })).toBeVisible();
+  await expect.poll(() => readIdbKeys(page)).toEqual({
+    bundle: {
+      version: 1,
+      hasLevelText: true,
+      hasBackground: true,
+      hasSprites: true,
+      hasMusic: true,
+      hasSounds: true,
+    },
+    source: true,
+  });
+
+  await page.getByRole('button', { name: /Play Treasure Island/ }).click();
+  await expect(page.getByLabel('Treasure Island harbor game')).toBeVisible();
+});
+
+test('user-imported IPA recovers offline after an unreadable cached image entry', async ({ page, context }) => {
+  await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({ status: 404 }));
+  await page.goto('/');
+  const addFiles = page.getByRole('button', { name: /Add game files/ });
+  await expect(addFiles).toBeVisible();
+
+  const chooser = page.waitForEvent('filechooser');
+  await addFiles.click();
+  await (await chooser).setFiles({ name: 'player-owned.ipa', mimeType: 'application/zip', buffer: syntheticGame() });
+  await expect(page.getByRole('button', { name: /Play Treasure Island/ })).toBeVisible();
+
+  await expect.poll(() => readIdbKeys(page)).toEqual({
+    bundle: {
+      version: 1,
+      hasLevelText: true,
+      hasBackground: true,
+      hasSprites: true,
+      hasMusic: true,
+      hasSounds: true,
+    },
+    source: true,
+  });
+
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true);
+
+  // Corrupt the cached background PNG blob so schema checks pass but image decode fails.
+  await page.evaluate(() => new Promise<void>((resolve, reject) => {
+    const req = indexedDB.open('harbor-master-standalone', 1);
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction('files', 'readwrite');
+      const store = tx.objectStore('files');
+      const getReq = store.get('hd-assets');
+      getReq.onsuccess = () => {
+        const bundle = getReq.result;
+        bundle.background = new Blob([new Uint8Array([0, 1, 2, 3])], { type: 'image/png' });
+        store.put(bundle, 'hd-assets');
+      };
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+    };
+  }));
+
+  await page.unroute('**/game/harbor-hd-assets.zip');
+  await context.setOffline(true);
+  await page.reload();
+
+  await expect(page.getByRole('button', { name: /Play Treasure Island/ })).toBeVisible();
+  await expect.poll(() => readIdbKeys(page)).toEqual({
+    bundle: {
+      version: 1,
+      hasLevelText: true,
+      hasBackground: true,
+      hasSprites: true,
+      hasMusic: true,
+      hasSounds: true,
+    },
+    source: true,
+  });
+
+  await page.getByRole('button', { name: /Play Treasure Island/ }).click();
+  await expect(page.getByLabel('Treasure Island harbor game')).toBeVisible();
+});
+
+test('invalid stored bundle schema without a local archive falls back to fetching game files', async ({ page }) => {
   await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({ status: 404 }));
   await page.goto('/');
   await expect(page.getByRole('button', { name: /Add game files/ })).toBeVisible();
@@ -220,6 +346,6 @@ test('invalid stored bundle schema is discarded and falls back to fetching game 
       hasMusic: true,
       hasSounds: true,
     },
-    legacy: false,
+    source: true,
   });
 });
