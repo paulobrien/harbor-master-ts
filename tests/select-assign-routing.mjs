@@ -66,7 +66,7 @@ try {
   }
 
   // 2. Full game.ts integration tests (keyboard + single-pointer + simulation)
-  let source = await readFile(resolve('src/game.ts'), 'utf8');
+  let source = (await readFile(resolve('src/game.ts'), 'utf8')).replace(/\r\n/g, '\n');
   const marker = '  reset();\n  render();\n  return {';
   assert.ok(source.includes(marker));
   source = source.replace(

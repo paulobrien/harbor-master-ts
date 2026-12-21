@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 
 const dir = await mkdtemp(join(tmpdir(), 'harbor-arrival-'));
 try {
-  let source = await readFile('src/game.ts', 'utf8');
+  let source = (await readFile('src/game.ts', 'utf8')).replace(/\r\n/g, '\n');
   const marker = '  reset();\n  render();\n  return {';
   assert.ok(source.includes(marker));
   source = source.replace(marker, `  reset();\n  render();\n  (globalThis as any).__arrivalTest = {spawn, update, render, getShips:()=>ships, routeCount:()=>routes.size};\n  return {`);
