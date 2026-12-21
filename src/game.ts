@@ -3,16 +3,6 @@ import { nativeTouchSegment, sampleNativeCurve } from './curves';
 import { chooseBoatSize, chooseSpawnCandidate } from './spawn';
 import { advancePressure, initialPressure, parsePressureConfig, recordSuccessfulSpawn } from './stress';
 import { fingerprintLevel, isValidShiftSave, type SaveLevel, type ShiftSave } from './shift-save';
-import {
-  buildDockRoute,
-  buildSeaExitRoute,
-  clipSegment,
-  createNavigationGrid,
-  insidePolygon,
-  isPointInLand,
-  nearestShore,
-  seaExitMarkers,
-} from './routing';
 
 /** A deliberately independent simulation: all original level data comes from the player's IPA. */
 type Point = { x: number; y: number };
@@ -115,6 +105,72 @@ export function saveLevelForAssets(levelText: string): SaveLevel {
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
 const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(max, n));
 
+function insidePolygon(p: Point, polygon: Point[]): boolean {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const a = polygon[i], b = polygon[j];
+    if ((a.y > p.y) !== (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x) inside = !inside;
+  }
+  return inside;
+}
+
+/** Closest shoreline point, used to distinguish a dock departure from a
+ * gesture that starts on the boundary and heads into land. */
+function nearestShore(point: Point, polygon: Point[]): {point: Point; distanceSquared: number} {
+  let nearest = {point: polygon[0], distanceSquared: Infinity};
+  for (let i = 0; i < polygon.length; i++) {
+    const a = polygon[i], b = polygon[(i + 1) % polygon.length];
+    const dx = b.x - a.x, dy = b.y - a.y, lengthSquared = dx * dx + dy * dy;
+    if (lengthSquared < 1e-18) continue;
+    const t = clamp(((point.x - a.x) * dx + (point.y - a.y) * dy) / lengthSquared, 0, 1);
+    const closest = {x: a.x + t * dx, y: a.y + t * dy};
+    const distanceSquared = (point.x - closest.x) ** 2 + (point.y - closest.y) ** 2;
+    if (distanceSquared < nearest.distanceSquared) nearest = {point: closest, distanceSquared};
+  }
+  return nearest;
+}
+
+/** Clip a player's route to the first shoreline it crosses. */
+function clipSegment(start: Point, end: Point, polygons: Point[][]): Point | null {
+  const rx = end.x - start.x, ry = end.y - start.y;
+  const length = Math.hypot(rx, ry);
+  if (length < 1e-9) return null;
+  let earliest = Infinity;
+  for (const polygon of polygons) {
+    const nearest = nearestShore(start, polygon);
+    const onBoundary = nearest.distanceSquared < 1e-12;
+    const startsInside = !onBoundary && insidePolygon(start, polygon);
+    if (onBoundary) {
+      // The ray-casting test assigns boundary points inconsistently. Look just
+      // ahead instead, so a dock on the shore can leave but not enter land.
+      const probe = {x: start.x + rx / length * 1e-4, y: start.y + ry / length * 1e-4};
+      if (insidePolygon(probe, polygon) && nearestShore(probe, polygon).distanceSquared >= 1e-12) return {...start};
+    } else if (startsInside) {
+      // A previously saved boat can already be inside land. Permit it to head
+      // toward the nearest shore, but never farther into the polygon.
+      const toShore = {x: nearest.point.x - start.x, y: nearest.point.y - start.y};
+      if (rx * toShore.x + ry * toShore.y <= 0) return {...start};
+    }
+    const crossings: number[] = [];
+    for (let i = 0; i < polygon.length; i++) {
+      const a = polygon[i], b = polygon[(i + 1) % polygon.length];
+      const sx = b.x - a.x, sy = b.y - a.y;
+      const denominator = rx * sy - ry * sx;
+      if (Math.abs(denominator) < 1e-9) continue;
+      const qx = a.x - start.x, qy = a.y - start.y;
+      const t = (qx * sy - qy * sx) / denominator;
+      const u = (qx * ry - qy * rx) / denominator;
+      if (t > 1e-9 && t <= 1 && u >= 0 && u <= 1) crossings.push(t);
+    }
+    crossings.sort((a, b) => a - b);
+    // Starting inside is only allowed as an escape. Ignore the first exit,
+    // while still stopping a segment that re-enters a concave shoreline.
+    const distinct = crossings.filter((t, i) => i === 0 || t - crossings[i - 1] > 1e-9);
+    if (distinct[startsInside ? 1 : 0] !== undefined) earliest = Math.min(earliest, distinct[startsInside ? 1 : 0]);
+  }
+  return Number.isFinite(earliest) ? {x: start.x + rx * earliest, y: start.y + ry * earliest} : null;
+}
+
 /** Find the first shoreline crossed by the boat's center during this frame. */
 function shoreContact(start: Point, end: Point, polygon: Point[]): {nx: number; ny: number; t: number} | null {
   const rx = end.x - start.x, ry = end.y - start.y;
@@ -180,8 +236,6 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
   const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
     ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
   const level = parseLevel(assets.levelText);
-  const navGrid = createNavigationGrid(level.width, level.height, level.land);
-  const seaMarkers = seaExitMarkers(navGrid);
   canvas.width = level.width;
   canvas.height = level.height;
   canvas.style.touchAction = 'none';
@@ -243,10 +297,13 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
   const routes = new Map<number, ActiveRoute>();
   const pendingTaps = new Map<number, { start: Point; moved: boolean }>();
   let selectedShipId: number | null = null;
-  let detourPoint: Point | null = null;
+  let selectionEdited = false;
+  let routeCursor: Point | null = null;
   const TAP_THRESHOLD = 10;
   const DOCK_TAP_RADIUS = 48;
   const SEA_EDGE_MARGIN = 48;
+  const CURSOR_STEP = 48;
+  const FINE_CURSOR_STEP = 16;
   type WakeSegment = Point & { angle: number; age: number; size: number };
   type BoatWake = { sinceLast: number; segments: WakeSegment[] };
   const wakes = new Map<number, BoatWake>();
@@ -316,8 +373,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
     pressure = initialPressure(pressureConfig);
     routes.clear();
     pendingTaps.clear();
-    selectedShipId = null;
-    detourPoint = null;
+    clearSelection();
     wakes.clear();
     routeFlash = null;
     gameOver = false;
@@ -362,7 +418,8 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
     routes.clear();
     pendingTaps.clear();
     selectedShipId = null;
-    detourPoint = null;
+    selectionEdited = false;
+    routeCursor = null;
     sound('crash');
     callbacks.onStatus?.('Collision! Try again?');
     callbacks.onGameOver?.(score);
@@ -756,24 +813,27 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
     if (running) animationFrame = requestAnimationFrame(frame);
   }
 
+  function isPointInLand(point: Point): boolean {
+    return level.land.some(polygon => insidePolygon(point, polygon));
+  }
   function isShipSelectable(ship: Ship): boolean {
     return ship.spawnElapsed === undefined && ship.state !== 'docking' && ship.state !== 'unloading';
+  }
+  function clearSelection(announce = false) {
+    const hadSelection = selectedShipId !== null || routeCursor !== null;
+    selectedShipId = null;
+    selectionEdited = false;
+    routeCursor = null;
+    if (announce && hadSelection) callbacks.onStatus?.('Selection cancelled.');
   }
   function getSelectedShip(): Ship | null {
     if (selectedShipId === null) return null;
     const ship = ships.find(candidate => candidate.id === selectedShipId);
     if (!ship || !isShipSelectable(ship)) {
-      selectedShipId = null;
-      detourPoint = null;
+      clearSelection();
       return null;
     }
     return ship;
-  }
-  function clearSelection(announce = false) {
-    const hadSelection = selectedShipId !== null || detourPoint !== null;
-    selectedShipId = null;
-    detourPoint = null;
-    if (announce && hadSelection) callbacks.onStatus?.('Selection cancelled.');
   }
   function cargoName(type: number): string {
     return ['yellow', 'purple', 'red'][type] ?? `cargo ${type + 1}`;
@@ -795,18 +855,19 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
       .map((dock, index) => ({ dock, number: index + 1 }))
       .filter(({ dock }) => hasCargoFor(ship, dock.cargo));
   }
-  function selectShip(ship: Ship) {
+  function selectShip(ship: Ship, edited = false) {
     selectedShipId = ship.id;
-    detourPoint = null;
+    selectionEdited = edited;
+    routeCursor = null;
     const size = shipSizeLabel(ship);
     if (ship.cargo > 0) {
       const matches = matchingDocksFor(ship);
       const dockHint = matches.length
-        ? `Press ${matches.map(m => m.number).join(' or ')} or Enter to dock.`
+        ? `Use arrow keys and Enter or tap to plot waypoints, or press ${matches.map(m => m.number).join(' or ')} when clear to dock.`
         : 'No matching dock available.';
       callbacks.onStatus?.(`Selected ${size} boat with ${describeShipCargo(ship)}. ${dockHint}`);
     } else {
-      callbacks.onStatus?.(`Selected empty ${size} boat. Press Enter or S, or click a sea edge, to send to sea.`);
+      callbacks.onStatus?.(`Selected empty ${size} boat. Use arrow keys and Enter or tap waypoints out to a sea edge.`);
     }
   }
   function cycleSelection(direction: 1 | -1) {
@@ -826,70 +887,142 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
     } else {
       target = selectable[(currentIndex + direction + selectable.length) % selectable.length];
     }
-    selectShip(target);
+    selectShip(target, false);
     sound('startPath');
   }
-  function assignShipToDock(ship: Ship, dock: Dock, dockNumber: number): boolean {
+  function routeAnchor(ship: Ship): Point {
+    return selectionEdited && ship.path.length ? ship.path[ship.path.length - 1] : { x: ship.x, y: ship.y };
+  }
+  function prepareRouteEdit(ship: Ship) {
+    if (!selectionEdited) {
+      ship.path = [];
+      ship.targetDock = null;
+      selectionEdited = true;
+    }
+  }
+  function validateDirectSegments(start: Point, points: Point[], dock?: Dock): boolean {
+    let prev = start;
+    for (let i = 0; i < points.length; i++) {
+      const next = points[i];
+      const clipped = clipSegment(prev, next, level.land);
+      if (clipped && !(dock && i === points.length - 1 && distance(clipped, dock) < 1e-7)) return false;
+      prev = next;
+    }
+    return true;
+  }
+  function isNearSeaEdge(point: Point): boolean {
+    return point.x <= SEA_EDGE_MARGIN || point.x >= level.width - SEA_EDGE_MARGIN ||
+      point.y <= SEA_EDGE_MARGIN || point.y >= level.height - SEA_EDGE_MARGIN;
+  }
+  function projectSeaExit(point: Point): Point {
+    const distLeft = point.x;
+    const distRight = level.width - point.x;
+    const distTop = point.y;
+    const distBottom = level.height - point.y;
+    const minDist = Math.min(distLeft, distRight, distTop, distBottom);
+    const clampedX = clamp(point.x, 8, level.width - 8);
+    const clampedY = clamp(point.y, 8, level.height - 8);
+    if (minDist === distLeft) return { x: -20, y: clampedY };
+    if (minDist === distRight) return { x: level.width + 20, y: clampedY };
+    if (minDist === distTop) return { x: clampedX, y: -20 };
+    return { x: clampedX, y: level.height + 20 };
+  }
+  function appendDirectDockLeg(ship: Ship, dock: Dock, dockNumber: number): boolean {
     if (!hasCargoFor(ship, dock.cargo)) {
       callbacks.onStatus?.(`Dock ${dockNumber} does not accept this boat's cargo.`);
       return false;
     }
-    const departingDock = ship.state === 'waiting' ? ship.dock : null;
-    const route = buildDockRoute(navGrid, ship, ship.angle, ship.size, dock, detourPoint, departingDock);
-    if (!route || !route.length) {
-      callbacks.onStatus?.(`Route to dock ${dockNumber} is blocked by land.`);
+    const start = routeAnchor(ship);
+    const before = selectionEdited && ship.path.length >= 2
+      ? ship.path[ship.path.length - 2]
+      : (selectionEdited && ship.path.length === 1 ? { x: ship.x, y: ship.y } : null);
+    const departureAngle = ship.state === 'waiting' && ship.dock
+      ? -ship.dock.angle * Math.PI / 180 + Math.PI : ship.angle;
+    const heading = { x: Math.cos(departureAngle), y: Math.sin(departureAngle) };
+    const dx = before ? start.x - before.x : 0, dy = before ? start.y - before.y : 0;
+    const len = Math.hypot(dx, dy);
+    const naturalDir = len > 1e-9 ? { x: dx / len, y: dy / len } : heading;
+    const dockAngle = -dock.angle * Math.PI / 180;
+    const dockDir = { x: Math.cos(dockAngle), y: Math.sin(dockAngle) };
+    const approach = dockApproach(dock, [2, 5, 10][ship.size] ?? 2);
+    const candidates: Point[][] = [
+      [...sampleNativeCurve(start, naturalDir, approach, dockDir), { x: dock.x, y: dock.y }],
+      [...sampleNativeCurve(start, dockDir, approach, dockDir), { x: dock.x, y: dock.y }],
+      [{ ...approach }, { x: dock.x, y: dock.y }],
+    ];
+    const leg = candidates.find(points => validateDirectSegments(start, points, dock));
+    if (!leg) {
+      callbacks.onStatus?.(`Path to dock ${dockNumber} is blocked by land. Add a waypoint around the shoreline first.`);
       return false;
     }
+    prepareRouteEdit(ship);
     if (ship.state === 'waiting') departDock(ship);
-    ship.path = route;
+    ship.path.push(...leg);
     ship.targetDock = dock;
     routeFlash = { x: dock.x, y: dock.y, age: 0 };
     sound('endPath');
-    selectedShipId = null;
-    detourPoint = null;
+    clearSelection();
     const occupiedNote = dock.occupant !== null ? ' Warning: dock is occupied.' : '';
     callbacks.onStatus?.(`Assigned ${shipSizeLabel(ship)} boat to dock ${dockNumber}.${occupiedNote}`);
     return true;
   }
-  function assignShipToBestDock(ship: Ship): boolean {
-    const matches = matchingDocksFor(ship);
-    if (!matches.length) {
-      callbacks.onStatus?.('No matching dock for this boat.');
-      return false;
-    }
-    matches.sort((a, b) => {
-      const aOccupied = a.dock.occupant !== null ? 1 : 0;
-      const bOccupied = b.dock.occupant !== null ? 1 : 0;
-      if (aOccupied !== bOccupied) return aOccupied - bOccupied;
-      return distance(ship, a.dock) - distance(ship, b.dock);
-    });
-    for (const match of matches) {
-      if (assignShipToDock(ship, match.dock, match.number)) return true;
-    }
-    callbacks.onStatus?.('All matching docks are blocked by land.');
-    return false;
-  }
-  function assignShipToSea(ship: Ship, targetEdgePoint?: Point | null): boolean {
+  function appendDirectSeaExit(ship: Ship, targetEdgePoint: Point): boolean {
     if (ship.cargo > 0) {
       callbacks.onStatus?.('Unload cargo at a matching dock before sending this boat to sea.');
       return false;
     }
-    const departingDock = ship.state === 'waiting' ? ship.dock : null;
-    const route = buildSeaExitRoute(navGrid, ship, targetEdgePoint, detourPoint, departingDock);
-    if (!route || !route.length) {
-      callbacks.onStatus?.('Sea exit route is blocked by land.');
+    const start = routeAnchor(ship);
+    const exit = projectSeaExit(targetEdgePoint);
+    if (clipSegment(start, exit, level.land)) {
+      callbacks.onStatus?.('Path to sea edge is blocked by land. Add a waypoint around the shoreline first.');
       return false;
     }
+    prepareRouteEdit(ship);
     if (ship.state === 'waiting') departDock(ship);
-    ship.path = route;
+    ship.path.push(exit);
     ship.targetDock = null;
-    const end = route[route.length - 1];
-    routeFlash = { x: clamp(end.x, 8, level.width - 8), y: clamp(end.y, 8, level.height - 8), age: 0 };
+    routeFlash = { x: clamp(exit.x, 8, level.width - 8), y: clamp(exit.y, 8, level.height - 8), age: 0 };
     sound('endPath');
-    selectedShipId = null;
-    detourPoint = null;
+    clearSelection();
     callbacks.onStatus?.(`Sent empty ${shipSizeLabel(ship)} boat out to sea.`);
     return true;
+  }
+  function appendWaypoint(ship: Ship, point: Point): boolean {
+    const target = { x: clamp(point.x, 8, level.width - 8), y: clamp(point.y, 8, level.height - 8) };
+    if (isPointInLand(target)) {
+      callbacks.onStatus?.('Cannot place a waypoint on land.');
+      return false;
+    }
+    const start = routeAnchor(ship);
+    if (distance(start, target) < 6) {
+      callbacks.onStatus?.('Move farther from the current route point to place a waypoint.');
+      return false;
+    }
+    if (clipSegment(start, target, level.land)) {
+      callbacks.onStatus?.('Path is blocked by land. Place a waypoint around the shoreline first.');
+      return false;
+    }
+    prepareRouteEdit(ship);
+    if (ship.state === 'waiting') departDock(ship);
+    ship.path.push(target);
+    ship.targetDock = null;
+    routeFlash = { ...target, age: 0 };
+    if (routeCursor) routeCursor = { ...target };
+    sound('startPath');
+    callbacks.onStatus?.(ship.cargo > 0
+      ? 'Waypoint added. Add another waypoint or select a matching dock.'
+      : 'Waypoint added. Continue to a sea edge.');
+    return true;
+  }
+  function undoWaypoint(ship: Ship) {
+    if (selectionEdited && ship.path.length > 0) {
+      ship.path.pop();
+      ship.targetDock = null;
+      if (routeCursor) routeCursor = routeAnchor(ship);
+      callbacks.onStatus?.('Removed last waypoint.');
+    } else {
+      callbacks.onStatus?.('No waypoints to remove.');
+    }
   }
   function findClickedDock(ship: Ship, point: Point): { dock: Dock; number: number } | null {
     let best: { dock: Dock; number: number; dist: number; matches: boolean } | null = null;
@@ -905,33 +1038,58 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
     }
     return best ? { dock: best.dock, number: best.number } : null;
   }
+  function commitPoint(ship: Ship, point: Point): boolean {
+    const clickedDock = findClickedDock(ship, point);
+    if (clickedDock) {
+      if (ship.cargo <= 0) {
+        callbacks.onStatus?.('This boat is empty. Plot a route to a sea edge.');
+        return false;
+      }
+      return appendDirectDockLeg(ship, clickedDock.dock, clickedDock.number);
+    }
+    if (ship.cargo === 0 && isNearSeaEdge(point)) {
+      return appendDirectSeaExit(ship, point);
+    }
+    return appendWaypoint(ship, point);
+  }
   function drawSelectionOverlay() {
     const selected = getSelectedShip();
     if (!selected) return;
     const pulse = reducedMotion?.matches ? 0 : Math.sin(elapsed * 5) * 2;
 
     ctx.save();
-    // 1. Pending detour preview line and waypoint marker
-    if (detourPoint) {
+    // 1. Keyboard route cursor and preview segment from current route anchor
+    if (routeCursor) {
+      const anchor = routeAnchor(selected);
+      const clampedCursor = { x: clamp(routeCursor.x, 10, level.width - 10), y: clamp(routeCursor.y, 10, level.height - 10) };
+      const blocked = clipSegment(anchor, routeCursor, level.land) !== null;
       ctx.beginPath();
-      ctx.moveTo(selected.x, selected.y);
-      ctx.lineTo(detourPoint.x, detourPoint.y);
-      ctx.strokeStyle = 'rgba(245, 214, 151, 0.85)';
+      ctx.moveTo(anchor.x, anchor.y);
+      ctx.lineTo(clampedCursor.x, clampedCursor.y);
+      ctx.strokeStyle = blocked ? 'rgba(242, 114, 92, 0.9)' : 'rgba(245, 214, 151, 0.9)';
       ctx.lineWidth = 3;
       ctx.setLineDash([8, 6]);
       ctx.stroke();
       ctx.setLineDash([]);
 
       ctx.beginPath();
-      ctx.arc(detourPoint.x, detourPoint.y, 9, 0, Math.PI * 2);
-      ctx.fillStyle = '#092b35';
+      ctx.arc(clampedCursor.x, clampedCursor.y, 11, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(9, 43, 53, 0.85)';
       ctx.fill();
       ctx.lineWidth = 3;
-      ctx.strokeStyle = '#f5d697';
+      ctx.strokeStyle = blocked ? '#f2725c' : '#f5d697';
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(clampedCursor.x - 5, clampedCursor.y);
+      ctx.lineTo(clampedCursor.x + 5, clampedCursor.y);
+      ctx.moveTo(clampedCursor.x, clampedCursor.y - 5);
+      ctx.lineTo(clampedCursor.x, clampedCursor.y + 5);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#fff4db';
       ctx.stroke();
     }
 
-    // 2. Highlight valid matching docks (loaded boat) or sea exits (empty boat)
+    // 2. Highlight valid matching docks (loaded boat) or sea edge markers (empty boat)
     if (selected.cargo > 0) {
       for (const { dock, number } of matchingDocksFor(selected)) {
         const approach = dockApproach(dock, 14);
@@ -960,7 +1118,14 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
         ctx.fillText(String(number), badgeX, badgeY + 0.5);
       }
     } else {
-      for (const marker of seaMarkers) {
+      const edges: { point: Point; exit: Point; angle: number }[] = [
+        { point: { x: level.width / 2, y: 20 }, exit: { x: level.width / 2, y: -20 }, angle: -Math.PI / 2 },
+        { point: { x: level.width / 2, y: level.height - 20 }, exit: { x: level.width / 2, y: level.height + 20 }, angle: Math.PI / 2 },
+        { point: { x: 20, y: level.height / 2 }, exit: { x: -20, y: level.height / 2 }, angle: Math.PI },
+        { point: { x: level.width - 20, y: level.height / 2 }, exit: { x: level.width + 20, y: level.height / 2 }, angle: 0 },
+      ];
+      for (const marker of edges) {
+        if (isPointInLand(marker.point) || clipSegment(marker.point, marker.exit, level.land)) continue;
         ctx.save();
         ctx.translate(marker.point.x, marker.point.y);
         ctx.rotate(marker.angle);
@@ -1024,7 +1189,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
       return;
     }
     event.preventDefault();
-    if (selectedShipId !== null && selectedShipId !== nearest.id) detourPoint = null;
+    if (selectedShipId !== null && selectedShipId !== nearest.id) clearSelection();
     // The original clears the existing route as soon as the player selects a
     // ship, but the ship keeps moving while the replacement path is drawn.
     nearest.path = [];
@@ -1148,28 +1313,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
         const point = canvasPoint(event);
         const selected = getSelectedShip();
         if (selected && distance(point, pending.start) <= TAP_THRESHOLD) {
-          const clickedDock = findClickedDock(selected, point);
-          if (clickedDock) {
-            if (selected.cargo <= 0) {
-              callbacks.onStatus?.('This boat is empty. Click a sea edge or press Enter to send it out to sea.');
-            } else {
-              assignShipToDock(selected, clickedDock.dock, clickedDock.number);
-            }
-          } else if (
-            selected.cargo === 0 &&
-            (point.x <= SEA_EDGE_MARGIN || point.x >= level.width - SEA_EDGE_MARGIN ||
-              point.y <= SEA_EDGE_MARGIN || point.y >= level.height - SEA_EDGE_MARGIN)
-          ) {
-            assignShipToSea(selected, point);
-          } else if (!isPointInLand(point, level.land)) {
-            detourPoint = { x: clamp(point.x, 8, level.width - 8), y: clamp(point.y, 8, level.height - 8) };
-            routeFlash = { ...detourPoint, age: 0 };
-            callbacks.onStatus?.(selected.cargo > 0
-              ? 'Detour waypoint set. Click a matching dock to finish the route.'
-              : 'Detour waypoint set. Click a sea edge to finish the route.');
-          } else {
-            callbacks.onStatus?.('Cannot set a detour point on land.');
-          }
+          commitPoint(selected, point);
         }
       }
       return;
@@ -1178,13 +1322,10 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
     if (!route) return;
     event.preventDefault();
     if (!route.moved && !route.draft.length && !route.targetDock && isShipSelectable(route.ship)) {
-      selectShip(route.ship);
+      selectShip(route.ship, true);
     } else if (route.draft.length || route.targetDock) {
       sound('endPath');
-      if (selectedShipId === route.ship.id) {
-        selectedShipId = null;
-        detourPoint = null;
-      }
+      if (selectedShipId === route.ship.id) clearSelection();
       callbacks.onStatus?.('');
     }
     routes.delete(event.pointerId);
@@ -1197,14 +1338,35 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
   function keyDown(event: KeyboardEvent) {
     if (!running || gameOver || event.ctrlKey || event.metaKey || event.altKey) return;
     const key = event.key;
-    if (key === 'ArrowRight' || key === 'ArrowDown' || key === ']' || key === 'n' || key === 'N') {
+    if (key === ']' || key === 'n' || key === 'N') {
       event.preventDefault();
       cycleSelection(1);
-    } else if (key === 'ArrowLeft' || key === 'ArrowUp' || key === '[' || key === 'p' || key === 'P') {
+    } else if (key === '[' || key === 'p' || key === 'P') {
       event.preventDefault();
       cycleSelection(-1);
+    } else if (key === 'ArrowRight' || key === 'ArrowDown' || key === 'ArrowLeft' || key === 'ArrowUp') {
+      event.preventDefault();
+      const selected = getSelectedShip();
+      if (!selected) {
+        cycleSelection(key === 'ArrowRight' || key === 'ArrowDown' ? 1 : -1);
+        return;
+      }
+      const step = event.shiftKey ? FINE_CURSOR_STEP : CURSOR_STEP;
+      const base = routeCursor ?? routeAnchor(selected);
+      const dx = key === 'ArrowRight' ? step : key === 'ArrowLeft' ? -step : 0;
+      const dy = key === 'ArrowDown' ? step : key === 'ArrowUp' ? -step : 0;
+      routeCursor = {
+        x: clamp(base.x + dx, -24, level.width + 24),
+        y: clamp(base.y + dy, -24, level.height + 24),
+      };
+    } else if (key === 'Backspace') {
+      const selected = getSelectedShip();
+      if (selected) {
+        event.preventDefault();
+        undoWaypoint(selected);
+      }
     } else if (key === 'Escape') {
-      if (selectedShipId !== null || detourPoint !== null) {
+      if (selectedShipId !== null || routeCursor !== null) {
         event.preventDefault();
         clearSelection(true);
       }
@@ -1212,7 +1374,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
       event.preventDefault();
       const selected = getSelectedShip();
       if (!selected) {
-        callbacks.onStatus?.('Select a boat first with the arrow keys.');
+        callbacks.onStatus?.('Select a boat first with the arrow keys or N.');
         return;
       }
       const dockIndex = Number(key) - 1;
@@ -1222,10 +1384,10 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
         return;
       }
       if (selected.cargo <= 0) {
-        callbacks.onStatus?.('This boat is empty. Press Enter or S to send it out to sea.');
+        callbacks.onStatus?.('This boat is empty. Plot a route to a sea edge.');
         return;
       }
-      assignShipToDock(selected, dock, dockIndex + 1);
+      appendDirectDockLeg(selected, dock, dockIndex + 1);
     } else if (key === 'Enter' || key === ' ') {
       event.preventDefault();
       const selected = getSelectedShip();
@@ -1233,16 +1395,11 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
         cycleSelection(1);
         return;
       }
-      if (selected.cargo > 0) assignShipToBestDock(selected);
-      else assignShipToSea(selected);
-    } else if (key === 's' || key === 'S' || key === 'e' || key === 'E') {
-      event.preventDefault();
-      const selected = getSelectedShip();
-      if (!selected) {
-        callbacks.onStatus?.('Select an empty boat first with the arrow keys.');
+      if (!routeCursor) {
+        callbacks.onStatus?.('Use the arrow keys to aim a waypoint, or tap the harbor.');
         return;
       }
-      assignShipToSea(selected);
+      commitPoint(selected, routeCursor);
     }
   }
   canvas.addEventListener('pointerdown', pointerDown);
@@ -1292,7 +1449,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
     score = saved.score; nextId = saved.nextId; elapsed = saved.elapsed;
     pressure = {...saved.pressure};
     activePacing = {...saved.activePacing, maxSmall: saved.activePacing.maxSmall ?? initialPacing.maxSmall};
-    routes.clear(); pendingTaps.clear(); selectedShipId = null; detourPoint = null;
+    routes.clear(); pendingTaps.clear(); clearSelection();
     wakes.clear(); routeFlash = null; gameOver = false; lastFrame = 0;
     updateScore(); render();
     return true;
@@ -1332,8 +1489,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
       canvas.removeEventListener('pointerup', pointerUp);
       canvas.removeEventListener('pointercancel', pointerCancel);
       canvas.removeEventListener('keydown', keyDown);
-      selectedShipId = null;
-      detourPoint = null;
+      clearSelection();
       for (const element of audio.values()) { element.pause(); element.removeAttribute('src'); }
       for (const url of audioUrls) URL.revokeObjectURL(url);
     },
