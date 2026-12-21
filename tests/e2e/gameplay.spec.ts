@@ -154,3 +154,95 @@ test('dragging to a dock across an island stops at the shore', async ({ page, co
   expect(saved.ships[0].path.length).toBeGreaterThan(0);
   expect(saved.ships[0].path.at(-1).x).toBeGreaterThanOrEqual(611.99);
 });
+
+test('keyboard select-and-assign routes a boat around an island to dock and then out to sea', async ({ page }) => {
+  const level = `${syntheticLevel}landElement\n4\n0 100\n100 100\n100 0\n0 0\n`;
+  await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({
+    status: 200, contentType: 'application/zip', body: syntheticGame(level),
+  }));
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: /Play Treasure Island/ })).toBeVisible();
+  await page.evaluate(fingerprint => {
+    localStorage.setItem('harbor-auto-dock', '0');
+    localStorage.setItem('harbor-master-saved-shift-v1', JSON.stringify({
+      version: 1, levelFingerprint: fingerprint, shiftId: 'keyboard-route',
+      score: 0, nextId: 1, elapsed: 0, spawnIn: 0, lastWarning: 0,
+      pressure: { phase: 0, phaseElapsed: 0, spawnElapsed: 0, threshold: 1 },
+      activePacing: { from: 0, interval: 9999, maxSmall: 1, maxMedium: 0, maxLarge: 0 },
+      ships: [{ id: 0, x: 700, y: 334, angle: Math.PI, speed: 120, size: 0,
+        cargoType: 0, cargo: 1, state: 'sailing', path: [], dockIndex: null,
+        targetDockIndex: null, unloadTime: 0, entered: true }],
+    }));
+  }, fingerprintLevel(level));
+  await page.reload();
+  await page.getByRole('button', { name: /Continue shift/ }).click();
+
+  const canvas = page.getByLabel('Treasure Island harbor game');
+  const liveStatus = page.locator('#game-status');
+  await canvas.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(liveStatus).toContainText(/Selected small boat with yellow cargo/i);
+  await page.keyboard.press('1');
+  await expect(liveStatus).toContainText(/Assigned small boat to dock 1/i);
+  await expect(page.locator('#score')).toHaveText('1', { timeout: 10000 });
+
+  // Send the empty waiting boat out to sea using keyboard only.
+  await canvas.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(liveStatus).toContainText(/Selected empty small boat/i);
+  await page.keyboard.press('s');
+  await expect(liveStatus).toContainText(/Sent empty small boat out to sea/i);
+
+  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('harbor-master-saved-shift-v1') || '{}'));
+  if (saved.ships.length > 0) {
+    expect(saved.ships[0].state).toBe('sailing');
+    expect(saved.ships[0].dockIndex).toBeNull();
+  }
+});
+
+test('single-pointer clicks route a boat through a detour to a matching dock without dragging', async ({ page }) => {
+  await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({
+    status: 200, contentType: 'application/zip', body: syntheticGame(),
+  }));
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: /Play Treasure Island/ })).toBeVisible();
+  await page.evaluate(fingerprint => {
+    localStorage.setItem('harbor-auto-dock', '0');
+    localStorage.setItem('harbor-master-saved-shift-v1', JSON.stringify({
+      version: 1, levelFingerprint: fingerprint, shiftId: 'single-pointer-route',
+      score: 0, nextId: 1, elapsed: 0, spawnIn: 0, lastWarning: 0,
+      pressure: { phase: 0, phaseElapsed: 0, spawnElapsed: 0, threshold: 1 },
+      activePacing: { from: 0, interval: 9999, maxSmall: 1, maxMedium: 0, maxLarge: 0 },
+      ships: [{ id: 0, x: 260, y: 334, angle: 0, speed: 0, size: 0,
+        cargoType: 0, cargo: 1, state: 'sailing', path: [], dockIndex: null,
+        targetDockIndex: null, unloadTime: 0, entered: true }],
+    }));
+  }, fingerprintLevel(syntheticLevel));
+  await page.reload();
+  await page.getByRole('button', { name: /Continue shift/ }).click();
+
+  const canvas = page.getByLabel('Treasure Island harbor game');
+  const box = await canvas.boundingBox();
+  if (!box) throw new Error('Game canvas is not visible');
+  const clickAt = async (x: number, y: number) => {
+    await page.mouse.click(box.x + x / 1024 * box.width, box.y + y / 768 * box.height);
+  };
+  const liveStatus = page.locator('#game-status');
+
+  // 1. Single click boat to select
+  await clickAt(260, 334);
+  await expect(liveStatus).toContainText(/Selected small boat with yellow cargo/i);
+  // 2. Single click open water for a quick detour waypoint
+  await clickAt(380, 180);
+  await expect(liveStatus).toContainText(/Detour waypoint set/i);
+  // 3. Single click matching dock to assign route
+  await clickAt(512, 334);
+  await expect(liveStatus).toContainText(/Assigned small boat to dock 1/i);
+
+  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('harbor-master-saved-shift-v1') || '{}'));
+  expect(saved.ships[0].targetDockIndex).toBe(0);
+  expect(saved.ships[0].path.some((pt: { x: number; y: number }) => Math.hypot(pt.x - 380, pt.y - 180) < 15)).toBe(true);
+  expect(saved.ships[0].path.at(-1)).toEqual({ x: 512, y: 334 });
+});

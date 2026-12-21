@@ -20,6 +20,7 @@ const install = $<HTMLButtonElement>('#install');
 const change = $<HTMLButtonElement>('#change-file');
 const score = $<HTMLElement>('#score');
 const canvas = $<HTMLCanvasElement>('#canvas');
+const gameStatus = $<HTMLElement>('#game-status');
 const overlay = $<HTMLElement>('#overlay');
 const overlayTitle = $<HTMLElement>('#overlay-title');
 const overlayText = $<HTMLElement>('#overlay-text');
@@ -221,6 +222,7 @@ function begin(restoreShift: ShiftSave | null = null) {
   shiftRecorder = new ShiftRecorder(localStore, currentShiftId);
   controller = createGame(canvas, assets, {
     onScore: n => { score.textContent = String(n); },
+    onStatus: message => { gameStatus.textContent = message; },
     onGameOver: n => {
       clearShiftSave(localStore);
       savedShift = null;

@@ -116,6 +116,26 @@ test('keyboard focus is visible on the dark game bar and light pause panel', asy
   await expect(speed).toHaveAttribute('aria-pressed', 'false');
 });
 
+test('Tab reaches #canvas with a visible focus indicator and does not trap focus', async ({ page }) => {
+  await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({
+    status: 200, contentType: 'application/zip', body: syntheticGame(),
+  }));
+  await page.goto('/');
+  await page.getByRole('button', { name: /Play Treasure Island/ }).click();
+  const pause = page.getByRole('button', { name: 'Pause', exact: true });
+  await pause.focus();
+  await page.keyboard.press('Tab');
+  const canvas = page.getByLabel('Treasure Island harbor game');
+  await expectFocus(canvas, '.game-wrap');
+  // Pressing Tab again should leave #canvas without trapping focus.
+  await page.keyboard.press('Tab');
+  await expect(canvas).not.toBeFocused();
+  // Live status region is present and polite.
+  const liveStatus = page.locator('#game-status');
+  await expect(liveStatus).toHaveAttribute('role', 'status');
+  await expect(liveStatus).toHaveAttribute('aria-live', 'polite');
+});
+
 test('reduced motion removes button movement and transitions', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({ status: 404 }));
