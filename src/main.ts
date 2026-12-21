@@ -19,6 +19,7 @@ const continueShift = $<HTMLButtonElement>('#continue-shift');
 const install = $<HTMLButtonElement>('#install');
 const change = $<HTMLButtonElement>('#change-file');
 const score = $<HTMLElement>('#score');
+const gameStatus = $<HTMLElement>('#game-status');
 const canvas = $<HTMLCanvasElement>('#canvas');
 const overlay = $<HTMLDialogElement>('#overlay');
 const overlayTitle = $<HTMLElement>('#overlay-title');
@@ -114,6 +115,77 @@ let ended = false;
 let installPrompt: (Event & { prompt(): Promise<void>; userChoice: Promise<{ outcome: string }> }) | undefined;
 
 function setStatus(text: string) { status.textContent = text; }
+const STATUS_THROTTLE_MS = 750;
+function createLiveAnnouncer(statusRegion: HTMLElement, throttleMs = STATUS_THROTTLE_MS) {
+  let lastStatus = '';
+  let lastStatusAt = -Infinity;
+  let pendingStatus = '';
+  let pendingMilestone = '';
+  let throttleTimer = 0;
+  let statusFrame = 0;
+
+  function writeStatus(text: string) {
+    if (statusFrame) cancelAnimationFrame(statusFrame);
+    statusFrame = 0;
+    if (statusRegion.textContent === text) {
+      statusRegion.textContent = '';
+      statusFrame = requestAnimationFrame(() => {
+        statusFrame = 0;
+        statusRegion.textContent = text;
+      });
+    } else {
+      statusRegion.textContent = text;
+    }
+  }
+
+  function flushPending() {
+    throttleTimer = 0;
+    const message = pendingMilestone && pendingStatus
+      ? `${pendingMilestone} ${pendingStatus}`
+      : (pendingMilestone || pendingStatus);
+    pendingMilestone = '';
+    pendingStatus = '';
+    if (!message) return;
+    lastStatus = message;
+    lastStatusAt = performance.now();
+    writeStatus(message);
+  }
+
+  function scheduleFlush(delay: number) {
+    if (throttleTimer) return;
+    throttleTimer = window.setTimeout(flushPending, Math.max(0, delay));
+  }
+
+  function status(message: string, milestone = false) {
+    const text = message.trim();
+    if (!text) return;
+    const now = performance.now();
+    const elapsed = now - lastStatusAt;
+    if (elapsed >= throttleMs && !throttleTimer) {
+      lastStatus = text;
+      lastStatusAt = now;
+      writeStatus(text);
+      return;
+    }
+    if (!milestone && text === lastStatus && !pendingStatus && !pendingMilestone) return;
+    if (milestone) pendingMilestone = text;
+    else pendingStatus = text;
+    scheduleFlush(throttleMs - elapsed);
+  }
+
+  function clear() {
+    if (throttleTimer) { clearTimeout(throttleTimer); throttleTimer = 0; }
+    if (statusFrame) { cancelAnimationFrame(statusFrame); statusFrame = 0; }
+    lastStatus = '';
+    lastStatusAt = -Infinity;
+    pendingStatus = '';
+    pendingMilestone = '';
+    statusRegion.textContent = '';
+  }
+
+  return { status, clear };
+}
+const announcer = createLiveAnnouncer(gameStatus);
 function showStats(stats: ShiftStats = readShiftStats(localStore)) {
   $<HTMLElement>('#shift-stats').hidden = stats.shifts === 0;
   $<HTMLElement>('#best-shift').textContent = String(stats.best);
@@ -223,6 +295,8 @@ function resumeGame() {
   pauseButton.focus();
 }
 function showPause(title: string, text: string, gameOver = false) {
+  // The focused modal supplies the announcement while the game screen is inert.
+  announcer.clear();
   isPaused = !gameOver;
   ended = gameOver;
   setToggleState(pauseButton, !gameOver);
@@ -259,17 +333,33 @@ function begin(restoreShift: ShiftSave | null = null) {
   syncMute();
   void soundtrack.play().catch(() => { /* A later tap may be needed on some browsers. */ });
   shiftRecorder = new ShiftRecorder(localStore, currentShiftId);
+  announcer.clear();
+  let lastScore = 0;
+  let restoringShift = !!restoreShift;
   controller = createGame(canvas, assets, {
-    onScore: n => { score.textContent = String(n); },
+    onScore: n => {
+      score.textContent = String(n);
+      const isMilestone = n === 1 || (n > 0 && n % 5 === 0);
+      if (!restoringShift && n > lastScore && isMilestone) {
+        announcer.status(`${n} cargo${n === 1 ? '' : 'es'} delivered.`, true);
+      }
+      lastScore = n;
+    },
+    onStatus: message => {
+      if (message === 'Collision! Try again?') return;
+      announcer.status(message);
+    },
     onGameOver: n => {
       clearShiftSave(localStore);
       savedShift = null;
       const stats = shiftRecorder.complete(n);
       showStats(stats);
-      showPause('Oh ship!', `The boats collided. You delivered ${n} cargo${n === 1 ? '' : 'es'}. Best shift: ${stats.best}.`, true);
+      const summary = `The boats collided. You delivered ${n} cargo${n === 1 ? '' : 'es'}. Best shift: ${stats.best}.`;
+      showPause('Oh ship!', summary, true);
     },
   });
   if (restoreShift && !controller.restore(restoreShift)) {
+    announcer.clear();
     controller.destroy(); controller = undefined;
     soundtrack.pause(); soundtrack.remove(); soundtrack = undefined;
     if (soundtrackUrl) URL.revokeObjectURL(soundtrackUrl);
@@ -280,6 +370,7 @@ function begin(restoreShift: ShiftSave | null = null) {
     focusWelcomeAction();
     return;
   }
+  restoringShift = false;
   isPaused = false;
   ended = false;
   controller.setEffectsVolume(effectsMuted ? 0 : effectsVolume);
@@ -307,6 +398,7 @@ restartButton.addEventListener('click', () => {
   isPaused = false;
   ended = false;
   setToggleState(pauseButton, false);
+  announcer.clear();
   clearShiftSave(localStore); savedShift = null; currentShiftId = newShiftId();
   shiftRecorder = new ShiftRecorder(localStore, currentShiftId);
   controller?.restart();
@@ -318,6 +410,7 @@ fastForwardButton.addEventListener('click', () => setFastForward(!fastForwardEna
 $<HTMLButtonElement>('#home').addEventListener('click', () => {
   closeOverlay();
   if (controller && !ended) { controller.pause(); persistActiveShift(); }
+  announcer.clear();
   controller?.destroy(); controller = undefined;
   isPaused = false;
   setToggleState(pauseButton, false);

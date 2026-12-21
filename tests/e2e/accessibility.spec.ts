@@ -415,7 +415,7 @@ test('game-over overlay is a modal dialog that focuses Play again and ignores Es
   await page.evaluate(fingerprint => {
     localStorage.setItem('harbor-master-saved-shift-v1', JSON.stringify({
       version: 1, levelFingerprint: fingerprint, shiftId: 'collision-a11y',
-      score: 0, nextId: 2, elapsed: 0, spawnIn: 0, lastWarning: 0,
+      score: 3, nextId: 2, elapsed: 0, spawnIn: 0, lastWarning: 0,
       pressure: { phase: 0, phaseElapsed: 0, spawnElapsed: 0, threshold: 1 },
       activePacing: { from: 0, interval: 9999, maxSmall: 2, maxMedium: 0, maxLarge: 0 },
       ships: [
@@ -433,9 +433,8 @@ test('game-over overlay is a modal dialog that focuses Play again and ignores Es
 
   const dialog = page.getByRole('dialog', { name: 'Oh ship!' });
   await expect(dialog).toBeVisible();
-  const description = (await page.locator('#overlay-text').textContent())?.trim() ?? '';
-  expect(description).toContain('The boats collided.');
-  await expect(dialog).toHaveAccessibleDescription(description);
+  await expect(dialog).toHaveAccessibleDescription('The boats collided. You delivered 3 cargoes. Best shift: 3.');
+  await expect(page.locator('#game-status')).toHaveText('');
 
   const restart = dialog.getByRole('button', { name: 'Play again' });
   const home = dialog.getByRole('button', { name: 'Back to harbor' });
@@ -463,4 +462,116 @@ test('game-over overlay is a modal dialog that focuses Play again and ignores Es
   await restart.click();
   await expect(dialog).toBeHidden();
   await expect(page.getByRole('button', { name: 'Pause', exact: true })).toBeFocused();
+  await expect(page.getByRole('status')).toHaveText('Draw a route from each boat to a matching dock.');
+});
+
+test('game screen announces instructions in a visually hidden status and clears it on exit', async ({ page }) => {
+  await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({
+    status: 200, contentType: 'application/zip', body: syntheticGame(),
+  }));
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: /Play Treasure Island/ })).toBeVisible();
+
+  const gameStatus = page.locator('#game-screen [role="status"]');
+  await expect(gameStatus).toHaveCount(1);
+  await expect(gameStatus).toHaveAttribute('aria-atomic', 'true');
+  await expect(gameStatus).toHaveText('');
+
+  await page.getByRole('button', { name: /Play Treasure Island/ }).click();
+  await expect(gameStatus).toHaveText('Draw a route from each boat to a matching dock.');
+  const box = await gameStatus.boundingBox();
+  expect(box).not.toBeNull();
+  expect(box!.width).toBeLessThanOrEqual(1);
+  expect(box!.height).toBeLessThanOrEqual(1);
+
+  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+  await page.getByRole('button', { name: 'Back to harbor' }).click();
+  await expect(gameStatus).toHaveText('');
+});
+
+test('live status region announces score milestones and throttles rapid shore bounces', async ({ page }) => {
+  const level = `${syntheticLevel}landElement\n4\n0 100\n100 100\n100 0\n0 0\n`;
+  await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({
+    status: 200, contentType: 'application/zip', body: syntheticGame(level),
+  }));
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: /Play Treasure Island/ })).toBeVisible();
+
+  const saveShift = (shift: Record<string, unknown>) => page.evaluate(({ fingerprint, data }) => {
+    localStorage.setItem('harbor-auto-dock', '0');
+    localStorage.setItem('harbor-master-saved-shift-v1', JSON.stringify({
+      version: 1, levelFingerprint: fingerprint, shiftId: 'live-region-test',
+      score: 0, nextId: 2, elapsed: 0, spawnIn: 0, lastWarning: 0,
+      pressure: { phase: 0, phaseElapsed: 0, spawnElapsed: 0, threshold: 1 },
+      activePacing: { from: 0, interval: 9999, maxSmall: 2, maxMedium: 0, maxLarge: 0 },
+      ...data,
+    }));
+  }, { fingerprint: fingerprintLevel(level), data: shift });
+
+  // 1st delivery announces milestone, 2nd delivery does not announce a score milestone.
+  await saveShift({
+    score: 0,
+    ships: [{
+      id: 0, x: 512, y: 334, angle: 0, speed: 40, size: 1,
+      cargoType: 0, cargo: 2, state: 'unloading', path: [],
+      dockIndex: 0, targetDockIndex: null, unloadTime: 0.1, entered: true,
+    }],
+  });
+  await page.reload();
+  await page.getByRole('button', { name: /Continue shift/ }).click();
+  const gameStatus = page.locator('#game-screen [role="status"]');
+  await expect(page.locator('#score')).toHaveText('1', { timeout: 5000 });
+  await expect(gameStatus).toHaveText('1 cargo delivered.');
+
+  // 5th delivery announces milestone.
+  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+  await page.getByRole('button', { name: 'Back to harbor' }).click();
+  await saveShift({
+    score: 4,
+    ships: [{
+      id: 0, x: 512, y: 334, angle: 0, speed: 40, size: 1,
+      cargoType: 0, cargo: 2, state: 'unloading', path: [],
+      dockIndex: 0, targetDockIndex: null, unloadTime: 0.1, entered: true,
+    }],
+  });
+  await page.reload();
+  await page.getByRole('button', { name: /Continue shift/ }).click();
+  await expect(page.locator('#score')).toHaveText('5', { timeout: 5000 });
+  await expect(gameStatus).toHaveText('5 cargoes delivered.');
+
+  // Rapid shore bounces coalesce within the throttle window.
+  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+  await page.getByRole('button', { name: 'Back to harbor' }).click();
+  await saveShift({
+    score: 2,
+    ships: [
+      {
+        id: 0, x: 614, y: 310, angle: Math.PI, speed: 80, size: 0,
+        cargoType: 0, cargo: 1, state: 'sailing', path: [],
+        dockIndex: null, targetDockIndex: null, unloadTime: 0, entered: true,
+      },
+      {
+        id: 1, x: 616, y: 355, angle: Math.PI, speed: 80, size: 0,
+        cargoType: 0, cargo: 1, state: 'sailing', path: [],
+        dockIndex: null, targetDockIndex: null, unloadTime: 0, entered: true,
+      },
+    ],
+  });
+  await page.reload();
+  await page.evaluate(() => {
+    const win = window as unknown as { __statusLog?: string[] };
+    win.__statusLog = [];
+    const region = document.querySelector('#game-screen [role="status"]')!;
+    new MutationObserver(() => {
+      const text = region.textContent?.trim();
+      if (text) win.__statusLog!.push(text);
+    }).observe(region, { childList: true, characterData: true, subtree: true });
+  });
+  await page.getByRole('button', { name: /Continue shift/ }).click();
+  await expect(gameStatus).toHaveText('The boat bounced off the shore. Draw a new route.', { timeout: 5000 });
+  const bounceAnnouncements = await page.evaluate(() => {
+    const win = window as unknown as { __statusLog?: string[] };
+    return (win.__statusLog ?? []).filter(text => text.includes('bounced off the shore'));
+  });
+  expect(bounceAnnouncements).toHaveLength(1);
 });
