@@ -32,7 +32,8 @@ type Ship = Point & {
 
 type Pacing = {from: number; interval: number; maxSmall: number; maxMedium: number; maxLarge: number;
   cargoTypes?: number; allowMultiCargo?: boolean};
-type Level = { width: number; height: number; docks: Dock[]; land: Point[][]; pacing: Pacing[] };
+type AABB = { minX: number; maxX: number; minY: number; maxY: number };
+type Level = { width: number; height: number; docks: Dock[]; land: Point[][]; landBounds: AABB[]; pacing: Pacing[] };
 
 export interface GameCallbacks {
   onScore?: (score: number) => void;
@@ -61,6 +62,7 @@ function parseLevel(text: string): Level {
   const height = size[1] || 768;
   const docks: Dock[] = [];
   const land: Point[][] = [];
+  const landBounds: AABB[] = [];
   const pacing: Pacing[] = [];
   for (let i = 0; i < lines.length; i++) {
     if (lines[i] === 'dockElement') {
@@ -75,11 +77,22 @@ function parseLevel(text: string): Level {
       const n = Number(lines[i + 1]);
       if (!Number.isInteger(n) || n < 3 || n > 1000 || i + 1 + n >= lines.length) continue;
       const polygon: Point[] = [];
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       for (let j = 0; j < n; j++) {
         const [x, y] = lines[i + 2 + j].split(/\s+/).map(Number);
-        if (Number.isFinite(x) && Number.isFinite(y)) polygon.push({ x: x + width / 2, y: height / 2 - y });
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+          const px = x + width / 2, py = height / 2 - y;
+          polygon.push({ x: px, y: py });
+          if (px < minX) minX = px;
+          if (px > maxX) maxX = px;
+          if (py < minY) minY = py;
+          if (py > maxY) maxY = py;
+        }
       }
-      if (polygon.length === n) land.push(polygon);
+      if (polygon.length === n) {
+        land.push(polygon);
+        landBounds.push({ minX, maxX, minY, maxY });
+      }
       i += n + 1;
     } else if (lines[i] === 'pacingElement') {
       const from = Number(lines[i + 1]?.split(/\s+/)[0]);
@@ -92,7 +105,7 @@ function parseLevel(text: string): Level {
     }
   }
   if (!docks.length) throw new Error('The selected level does not contain any docks.');
-  return { width, height, docks, land, pacing };
+  return { width, height, docks, land, landBounds, pacing };
 }
 
 /** Metadata required to reject saves from different or incompatible level data. */
@@ -104,6 +117,15 @@ export function saveLevelForAssets(levelText: string): SaveLevel {
 
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
 const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(max, n));
+const AABB_PAD = 1e-4;
+
+function pointInBounds(p: Point, bounds: AABB, pad = AABB_PAD): boolean {
+  return p.x >= bounds.minX - pad && p.x <= bounds.maxX + pad && p.y >= bounds.minY - pad && p.y <= bounds.maxY + pad;
+}
+
+function segmentIntersectsBounds(minX: number, maxX: number, minY: number, maxY: number, bounds: AABB, pad = AABB_PAD): boolean {
+  return maxX >= bounds.minX - pad && minX <= bounds.maxX + pad && maxY >= bounds.minY - pad && minY <= bounds.maxY + pad;
+}
 
 function insidePolygon(p: Point, polygon: Point[]): boolean {
   let inside = false;
@@ -117,26 +139,38 @@ function insidePolygon(p: Point, polygon: Point[]): boolean {
 /** Closest shoreline point, used to distinguish a dock departure from a
  * gesture that starts on the boundary and heads into land. */
 function nearestShore(point: Point, polygon: Point[]): {point: Point; distanceSquared: number} {
-  let nearest = {point: polygon[0], distanceSquared: Infinity};
+  let nearestX = polygon[0].x, nearestY = polygon[0].y, nearestDistanceSquared = Infinity;
   for (let i = 0; i < polygon.length; i++) {
     const a = polygon[i], b = polygon[(i + 1) % polygon.length];
     const dx = b.x - a.x, dy = b.y - a.y, lengthSquared = dx * dx + dy * dy;
     if (lengthSquared < 1e-18) continue;
     const t = clamp(((point.x - a.x) * dx + (point.y - a.y) * dy) / lengthSquared, 0, 1);
-    const closest = {x: a.x + t * dx, y: a.y + t * dy};
-    const distanceSquared = (point.x - closest.x) ** 2 + (point.y - closest.y) ** 2;
-    if (distanceSquared < nearest.distanceSquared) nearest = {point: closest, distanceSquared};
+    const cx = a.x + t * dx, cy = a.y + t * dy;
+    const ox = point.x - cx, oy = point.y - cy;
+    const distanceSquared = ox * ox + oy * oy;
+    if (distanceSquared < nearestDistanceSquared) {
+      nearestX = cx;
+      nearestY = cy;
+      nearestDistanceSquared = distanceSquared;
+    }
   }
-  return nearest;
+  return {point: {x: nearestX, y: nearestY}, distanceSquared: nearestDistanceSquared};
 }
 
 /** Clip a player's route to the first shoreline it crosses. */
-function clipSegment(start: Point, end: Point, polygons: Point[][]): Point | null {
+function clipSegment(start: Point, end: Point, polygons: Point[][], bounds?: AABB[]): Point | null {
   const rx = end.x - start.x, ry = end.y - start.y;
   const length = Math.hypot(rx, ry);
   if (length < 1e-9) return null;
+  const segMinX = start.x < end.x ? start.x : end.x;
+  const segMaxX = start.x > end.x ? start.x : end.x;
+  const segMinY = start.y < end.y ? start.y : end.y;
+  const segMaxY = start.y > end.y ? start.y : end.y;
   let earliest = Infinity;
-  for (const polygon of polygons) {
+  for (let pIndex = 0; pIndex < polygons.length; pIndex++) {
+    const box = bounds?.[pIndex];
+    if (box && !segmentIntersectsBounds(segMinX, segMaxX, segMinY, segMaxY, box)) continue;
+    const polygon = polygons[pIndex];
     const nearest = nearestShore(start, polygon);
     const onBoundary = nearest.distanceSquared < 1e-12;
     const startsInside = !onBoundary && insidePolygon(start, polygon);
@@ -369,8 +403,12 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
     const size = chooseBoatSize(counts, [activePacing.maxSmall, activePacing.maxMedium, activePacing.maxLarge]);
     if (size === null) return false;
     const candidate = chooseSpawnCandidate(level.width, level.height, size, c => {
-      if (level.land.some(p => insidePolygon(c.entry, p) || insidePolygon(c.clearance, p))) return false;
-      if (clipSegment(c.entry, c.clearance, level.land)) return false;
+      if (level.land.some((p, i) => {
+        const box = level.landBounds[i];
+        return ((!box || pointInBounds(c.entry, box)) && insidePolygon(c.entry, p))
+          || ((!box || pointInBounds(c.clearance, box)) && insidePolygon(c.clearance, p));
+      })) return false;
+      if (clipSegment(c.entry, c.clearance, level.land, level.landBounds)) return false;
       return !ships.some(ship => distance(ship, c.entry) < [50, 60, 75][size]);
     });
     if (!candidate) return false;
@@ -403,8 +441,15 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
   }
 
   function firstShoreContact(start: Point, end: Point, dock?: Dock | null) {
+    const segMinX = start.x < end.x ? start.x : end.x;
+    const segMaxX = start.x > end.x ? start.x : end.x;
+    const segMinY = start.y < end.y ? start.y : end.y;
+    const segMaxY = start.y > end.y ? start.y : end.y;
     let first: ReturnType<typeof shoreContact> = null;
-    for (const polygon of level.land) {
+    for (let i = 0; i < level.land.length; i++) {
+      const box = level.landBounds[i];
+      if (box && !segmentIntersectsBounds(segMinX, segMaxX, segMinY, segMaxY, box)) continue;
+      const polygon = level.land[i];
       let contact = shoreContact(start, end, polygon);
       // Old saved shifts can contain a boat inside land. Let it escape, but
       // reflect an incoming heading back toward the nearest shoreline.
@@ -608,7 +653,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
           if (!hasCargoFor(ship, candidate.cargo) || candidate.occupant !== null) return false;
           if (activeTarget) return activeTarget === candidate && ship.path.length === 0 && distance(ship, candidate) < .01;
           if (!canAutoDock || distance(ship, dockApproach(candidate, 20)) >= 24) return false;
-          const clipped = clipSegment(ship, candidate, level.land);
+          const clipped = clipSegment(ship, candidate, level.land, level.landBounds);
           return !clipped || distance(clipped, candidate) < 1e-7;
         });
         if (dock) {
@@ -830,7 +875,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
   function appendClippedSegments(route: ActiveRoute, points: Point[], dock?: Dock): boolean {
     for (const [index, point] of points.entries()) {
       const start = route.draft[route.draft.length - 1] || route.ship;
-      let clipped = clipSegment(start, point, level.land);
+      let clipped = clipSegment(start, point, level.land, level.landBounds);
       // A berth may lie exactly on the shore; reaching that endpoint is not
       // the same as drawing through the land behind it.
       if (clipped && dock && index === points.length - 1 && distance(clipped, dock) < 1e-7) clipped = null;
