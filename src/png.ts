@@ -1,8 +1,12 @@
 import { inflateSync } from 'fflate';
 
-/** Decode Apple's CgBI-optimised PNG into an ordinary browser image.
- * The game stores colour bytes in premultiplied BGRA order and raw DEFLATE. */
-export async function decodeApplePng(bytes: Uint8Array): Promise<HTMLImageElement> {
+export type DecodedPngData =
+  | { kind: 'rgba'; width: number; height: number; rgba: Uint8ClampedArray<ArrayBuffer> }
+  | { kind: 'png'; bytes: Uint8Array<ArrayBuffer> };
+
+/** Parse and decode Apple's CgBI-optimised PNG into raw RGBA pixels without DOM dependencies.
+ * Ordinary PNGs are returned as passthrough bytes. */
+export function decodeApplePngData(bytes: Uint8Array): DecodedPngData {
   const sig = [137, 80, 78, 71, 13, 10, 26, 10];
   if (!sig.every((b, i) => bytes[i] === b)) throw new Error('Invalid PNG image');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -22,7 +26,12 @@ export async function decodeApplePng(bytes: Uint8Array): Promise<HTMLImageElemen
     if (type === 'IEND') break;
   }
   if (!width || !height || width * height > 16000000) throw new Error('PNG has unsupported dimensions');
-  if (!apple) return loadImage(new Blob([bytes as BlobPart], { type: 'image/png' }));
+  if (!apple) {
+    const owned = bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? (bytes as Uint8Array<ArrayBuffer>)
+      : new Uint8Array(bytes);
+    return { kind: 'png', bytes: owned };
+  }
   if (depth !== 8 || colour !== 6 || (interlace !== 0 && interlace !== 1)) {
     throw new Error('Unsupported Apple PNG colour format');
   }
@@ -73,12 +82,26 @@ export async function decodeApplePng(bytes: Uint8Array): Promise<HTMLImageElemen
       previous = row;
     }
   }
-  const canvas = document.createElement('canvas'); canvas.width = width; canvas.height = height;
+  return { kind: 'rgba', width, height, rgba };
+}
+
+/** Convert decoded PNG data (raw RGBA pixels or standard PNG bytes) into an HTMLImageElement. */
+export async function decodedPngToImage(decoded: DecodedPngData): Promise<HTMLImageElement> {
+  if (decoded.kind === 'png') {
+    return loadImage(new Blob([decoded.bytes], { type: 'image/png' }));
+  }
+  const canvas = document.createElement('canvas'); canvas.width = decoded.width; canvas.height = decoded.height;
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas is unavailable');
-  ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
+  ctx.putImageData(new ImageData(decoded.rgba, decoded.width, decoded.height), 0, 0);
   const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob(b => b ? resolve(b) : reject(new Error('Could not convert game artwork')), 'image/png'));
   return loadImage(blob);
+}
+
+/** Decode Apple's CgBI-optimised PNG into an ordinary browser image.
+ * The game stores colour bytes in premultiplied BGRA order and raw DEFLATE. */
+export async function decodeApplePng(bytes: Uint8Array): Promise<HTMLImageElement> {
+  return decodedPngToImage(decodeApplePngData(bytes));
 }
 
 function loadImage(blob: Blob): Promise<HTMLImageElement> {
