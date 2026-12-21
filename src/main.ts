@@ -26,7 +26,10 @@ const overlayText = $<HTMLElement>('#overlay-text');
 const resumeButton = $<HTMLButtonElement>('#resume');
 const restartButton = $<HTMLButtonElement>('#restart');
 const muteButton = $<HTMLButtonElement>('#mute');
+const effectsButton = $<HTMLButtonElement>('#effects');
+const fullscreenButton = $<HTMLButtonElement>('#fullscreen');
 const fastForwardButton = $<HTMLButtonElement>('#fast-forward');
+const pauseButton = $<HTMLButtonElement>('#pause');
 const settings = $<HTMLDialogElement>('#settings');
 const musicSlider = $<HTMLInputElement>('#music-volume');
 const effectsSlider = $<HTMLInputElement>('#effects-volume');
@@ -63,9 +66,22 @@ let musicVolume = savedVolume('harbor-music-volume', .55);
 let effectsVolume = savedVolume('harbor-effects-volume', .65);
 let autoDockEnabled = readPreference('harbor-auto-dock') !== '0';
 let fastForwardEnabled = false;
+function setToggleState(
+  button: HTMLButtonElement,
+  pressed: boolean,
+  options?: { glyph?: string; title?: string },
+) {
+  button.setAttribute('aria-pressed', String(pressed));
+  if (options?.title !== undefined) button.title = options.title;
+  if (options?.glyph !== undefined) {
+    const glyph = button.querySelector<HTMLElement>('[aria-hidden="true"]');
+    if (glyph) glyph.textContent = options.glyph;
+    else button.textContent = options.glyph;
+  }
+}
 function setFastForward(enabled: boolean) {
   fastForwardEnabled = enabled;
-  fastForwardButton.setAttribute('aria-pressed', String(enabled));
+  setToggleState(fastForwardButton, enabled);
   controller?.setFastForward(enabled);
 }
 let shiftRecorder = new ShiftRecorder(localStore);
@@ -132,11 +148,13 @@ async function storeFile(file: File): Promise<void> {
   });
 }
 function syncMute() {
-  muteButton.textContent = muted ? '♪̸' : '♫';
-  muteButton.title = muted ? 'Unmute music' : 'Mute music';
-  muteButton.setAttribute('aria-label', muteButton.title);
+  setToggleState(muteButton, muted, {
+    glyph: muted ? '♪̸' : '♫',
+    title: muted ? 'Unmute music' : 'Mute music',
+  });
   if (soundtrack) soundtrack.muted = muted;
 }
+syncMute();
 async function load(file: File, shouldStore: boolean): Promise<boolean> {
   setStatus('Getting the harbor ready…');
   choose.disabled = true;
@@ -188,6 +206,7 @@ async function load(file: File, shouldStore: boolean): Promise<boolean> {
 function showPause(title: string, text: string, gameOver = false) {
   isPaused = !gameOver;
   ended = gameOver;
+  setToggleState(pauseButton, !gameOver);
   controller?.pause();
   if (!gameOver) persistActiveShift();
   soundtrack?.pause();
@@ -200,6 +219,7 @@ function showPause(title: string, text: string, gameOver = false) {
 function begin(restoreShift: ShiftSave | null = null) {
   if (!assets) return;
   setFastForward(false);
+  setToggleState(pauseButton, false);
   currentShiftId = restoreShift?.shiftId || newShiftId();
   saveProblem = false;
   welcome.hidden = true;
@@ -254,11 +274,12 @@ play.addEventListener('click', () => {
   begin();
 });
 continueShift.addEventListener('click', () => { if (savedShift) begin(savedShift); });
-$<HTMLButtonElement>('#pause').addEventListener('click', () => showPause('Paused', 'The harbor can wait a moment.'));
+pauseButton.addEventListener('click', () => showPause('Paused', 'The harbor can wait a moment.'));
 resumeButton.addEventListener('click', () => {
   if (!controller) return;
   overlay.hidden = true;
   isPaused = false;
+  setToggleState(pauseButton, false);
   controller.resume();
   void soundtrack?.play().catch(() => {});
 });
@@ -266,6 +287,7 @@ restartButton.addEventListener('click', () => {
   overlay.hidden = true;
   isPaused = false;
   ended = false;
+  setToggleState(pauseButton, false);
   clearShiftSave(localStore); savedShift = null; currentShiftId = newShiftId();
   shiftRecorder = new ShiftRecorder(localStore, currentShiftId);
   controller?.restart();
@@ -276,6 +298,8 @@ fastForwardButton.addEventListener('click', () => setFastForward(!fastForwardEna
 $<HTMLButtonElement>('#home').addEventListener('click', () => {
   if (controller && !ended) { controller.pause(); persistActiveShift(); }
   controller?.destroy(); controller = undefined;
+  isPaused = false;
+  setToggleState(pauseButton, false);
   soundtrack?.pause();
   soundtrack?.remove();
   soundtrack = undefined;
@@ -289,11 +313,11 @@ muteButton.addEventListener('click', () => {
   muted = !muted; writePreference('harbor-muted', muted ? '1' : '0'); syncMute();
   if (!muted && !isPaused && !ended) void soundtrack?.play().catch(() => {});
 });
-const effectsButton = $<HTMLButtonElement>('#effects');
 function syncEffects() {
-  effectsButton.textContent = effectsMuted ? '◖×' : '◖))';
-  effectsButton.title = effectsMuted ? 'Unmute sound effects' : 'Mute sound effects';
-  effectsButton.setAttribute('aria-label', effectsButton.title);
+  setToggleState(effectsButton, effectsMuted, {
+    glyph: effectsMuted ? '◖×' : '◖))',
+    title: effectsMuted ? 'Unmute sound effects' : 'Mute sound effects',
+  });
   controller?.setEffectsVolume(effectsMuted ? 0 : effectsVolume);
 }
 effectsButton.addEventListener('click', () => { effectsMuted = !effectsMuted; writePreference('harbor-effects-muted', effectsMuted ? '1' : '0'); syncEffects(); });
@@ -329,9 +353,18 @@ autoDocking.addEventListener('change', () => {
 $<HTMLButtonElement>('#welcome-settings').addEventListener('click', showSettings);
 $<HTMLButtonElement>('#game-settings').addEventListener('click', showSettings);
 syncVolumes();
-$<HTMLButtonElement>('#fullscreen').addEventListener('click', async () => {
+function syncFullscreen() {
+  const active = Boolean(document.fullscreenElement);
+  setToggleState(fullscreenButton, active, {
+    title: active ? 'Exit fullscreen' : 'Fullscreen',
+  });
+}
+document.addEventListener('fullscreenchange', syncFullscreen);
+syncFullscreen();
+fullscreenButton.addEventListener('click', async () => {
   try { if (document.fullscreenElement) await document.exitFullscreen(); else await document.documentElement.requestFullscreen(); }
   catch { /* Fullscreen support varies; installed apps request fullscreen via manifest. */ }
+  finally { syncFullscreen(); }
 });
 // Keep a recent state if the operating system closes the tablet app unexpectedly.
 window.setInterval(() => { if (controller && !isPaused && !ended) persistActiveShift(); }, 5000);
