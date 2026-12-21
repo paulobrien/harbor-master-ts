@@ -1,8 +1,8 @@
 import { inflateSync } from 'fflate';
 
-/** Decode Apple's CgBI-optimised PNG into an ordinary browser image.
+/** Decode Apple's CgBI-optimised PNG into a standard browser PNG Blob.
  * The game stores colour bytes in premultiplied BGRA order and raw DEFLATE. */
-export async function decodeApplePng(bytes: Uint8Array): Promise<HTMLImageElement> {
+export async function decodeApplePngBlob(bytes: Uint8Array): Promise<Blob> {
   const sig = [137, 80, 78, 71, 13, 10, 26, 10];
   if (!sig.every((b, i) => bytes[i] === b)) throw new Error('Invalid PNG image');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -22,7 +22,7 @@ export async function decodeApplePng(bytes: Uint8Array): Promise<HTMLImageElemen
     if (type === 'IEND') break;
   }
   if (!width || !height || width * height > 16000000) throw new Error('PNG has unsupported dimensions');
-  if (!apple) return loadImage(new Blob([bytes as BlobPart], { type: 'image/png' }));
+  if (!apple) return new Blob([bytes as BlobPart], { type: 'image/png' });
   if (depth !== 8 || colour !== 6 || (interlace !== 0 && interlace !== 1)) {
     throw new Error('Unsupported Apple PNG colour format');
   }
@@ -77,11 +77,15 @@ export async function decodeApplePng(bytes: Uint8Array): Promise<HTMLImageElemen
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas is unavailable');
   ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
-  const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob(b => b ? resolve(b) : reject(new Error('Could not convert game artwork')), 'image/png'));
-  return loadImage(blob);
+  return new Promise<Blob>((resolve, reject) => canvas.toBlob(b => b ? resolve(b) : reject(new Error('Could not convert game artwork')), 'image/png'));
 }
 
-function loadImage(blob: Blob): Promise<HTMLImageElement> {
+/** Decode Apple's CgBI-optimised PNG into an ordinary browser image. */
+export async function decodeApplePng(bytes: Uint8Array): Promise<HTMLImageElement> {
+  return loadImage(await decodeApplePngBlob(bytes));
+}
+
+export function loadImage(blob: Blob): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(blob); const image = new Image();
     image.onload = () => { URL.revokeObjectURL(url); resolve(image); };

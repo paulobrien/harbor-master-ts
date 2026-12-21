@@ -1,5 +1,7 @@
 import { unzipSync } from 'fflate';
-import { decodeApplePng } from './png';
+import { decodeApplePngBlob, loadImage } from './png';
+
+export const ASSET_BUNDLE_VERSION = 1;
 
 export interface GameAssets {
   background: HTMLImageElement;
@@ -9,8 +11,59 @@ export interface GameAssets {
   levelText: string;
 }
 
+export interface StoredAssetBundle {
+  version: number;
+  levelText: string;
+  background: Blob;
+  sprites: Blob;
+  music: Blob;
+  sounds: Record<string, Blob>;
+}
+
+export interface ImportedGame {
+  assets: GameAssets;
+  bundle: StoredAssetBundle;
+}
+
+function isNonEmptyBlob(value: unknown): value is Blob {
+  return value instanceof Blob && value.size > 0;
+}
+
+/** Validate that a record read from IndexedDB matches the current bundle schema. */
+export function isValidStoredAssetBundle(value: unknown): value is StoredAssetBundle {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  if (record.version !== ASSET_BUNDLE_VERSION) return false;
+  if (typeof record.levelText !== 'string' || record.levelText.length === 0) return false;
+  if (!isNonEmptyBlob(record.background) || !isNonEmptyBlob(record.sprites) || !isNonEmptyBlob(record.music)) {
+    return false;
+  }
+  if (typeof record.sounds !== 'object' || record.sounds === null || Array.isArray(record.sounds)) {
+    return false;
+  }
+  for (const sound of Object.values(record.sounds as Record<string, unknown>)) {
+    if (!isNonEmptyBlob(sound)) return false;
+  }
+  return true;
+}
+
+/** Hydrate runtime GameAssets directly from a pre-extracted IndexedDB bundle. */
+export async function hydrateAssetBundle(bundle: StoredAssetBundle): Promise<GameAssets> {
+  const [background, sprites] = await Promise.all([
+    loadImage(bundle.background),
+    loadImage(bundle.sprites),
+  ]);
+  return {
+    background,
+    sprites,
+    music: bundle.music,
+    sounds: bundle.sounds,
+    levelText: bundle.levelText,
+  };
+}
+
 /** Read an original Harbor Master HD IPA entirely on this device. */
-export async function importIpa(file: File): Promise<GameAssets> {
+export async function importIpa(file: File): Promise<ImportedGame> {
   if (file.size > 120 * 1024 * 1024) throw new Error('This file is too large to be a supported game IPA.');
   let files: Record<string, Uint8Array>;
   try {
@@ -29,9 +82,9 @@ export async function importIpa(file: File): Promise<GameAssets> {
     return files[key];
   };
   const levelText = new TextDecoder().decode(find('hmhd0001.lvl'));
-  const [background, sprites] = await Promise.all([
-    decodeApplePng(find('hmhd0001-texture.png')),
-    decodeApplePng(find('spritesTexture.png')),
+  const [backgroundBlob, spritesBlob] = await Promise.all([
+    decodeApplePngBlob(find('hmhd0001-texture.png')),
+    decodeApplePngBlob(find('spritesTexture.png')),
   ]);
   const sounds: Record<string, Blob> = {};
   for (const [name, data] of Object.entries(files)) {
@@ -45,7 +98,16 @@ export async function importIpa(file: File): Promise<GameAssets> {
     }
   }
   const music = new Blob([new Uint8Array(find('HarborMasterSeagulls.mp3'))], { type: 'audio/mpeg' });
-  return { background, sprites, music, sounds, levelText };
+  const bundle: StoredAssetBundle = {
+    version: ASSET_BUNDLE_VERSION,
+    levelText,
+    background: backgroundBlob,
+    sprites: spritesBlob,
+    music,
+    sounds,
+  };
+  const assets = await hydrateAssetBundle(bundle);
+  return { assets, bundle };
 }
 
 /** Convert the game's uncompressed Core Audio files to WAV for browser playback. */

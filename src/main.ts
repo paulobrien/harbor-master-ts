@@ -1,4 +1,5 @@
-import { importIpa, type GameAssets } from './importer';
+import { hydrateAssetBundle, importIpa, type GameAssets, type StoredAssetBundle } from './importer';
+import { deleteStoredBundle, readStoredAssets, storeAssetBundle } from './asset-store';
 import { fetchBundledGame } from './bundled';
 import { createGame, saveLevelForAssets, type GameController } from './game';
 import { readShiftSave, writeShiftSave, clearShiftSave, type ShiftSave } from './shift-save';
@@ -105,61 +106,86 @@ function showStats(stats: ShiftStats = readShiftStats(localStore)) {
   $<HTMLElement>('#total-cargo').textContent = String(stats.totalCargo);
 }
 showStats();
-function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open('harbor-master-standalone', 1);
-    request.onupgradeneeded = () => request.result.createObjectStore('files');
-    request.onerror = () => reject(request.error);
-    request.onsuccess = () => resolve(request.result);
+let uiLoadId = 0;
+let committedLoadId = 0;
+let pendingStorageWrite: Promise<void> = Promise.resolve();
+const STORAGE_WARNING = 'Ready to play! This device could not save the game files. You may need to add them again next time.';
+
+function setLoadControlsDisabled(disabled: boolean) {
+  choose.disabled = disabled;
+  change.disabled = disabled;
+  input.disabled = disabled;
+  play.disabled = disabled;
+  continueShift.disabled = disabled;
+}
+
+function publishReadyAssets(loaded: GameAssets): number {
+  assets = loaded;
+  committedLoadId += 1;
+  setStatus('Your game is ready. Let’s set sail!');
+  choose.hidden = true;
+  play.hidden = false;
+  change.hidden = false;
+  refreshContinue();
+  return committedLoadId;
+}
+
+function persistBundleInBackground(bundle: StoredAssetBundle, loadId: number, commitId: number): void {
+  pendingStorageWrite = pendingStorageWrite.then(async () => {
+    if (commitId !== committedLoadId) return;
+    try {
+      await storeAssetBundle(bundle);
+    } catch {
+      if (loadId === uiLoadId && commitId === committedLoadId) {
+        setStatus(STORAGE_WARNING);
+      }
+    }
   });
 }
-async function readStored(): Promise<File | undefined> {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const request = db.transaction('files', 'readonly').objectStore('files').get('hd-ipa');
-    request.onsuccess = () => { db.close(); resolve(request.result as File | undefined); };
-    request.onerror = () => { db.close(); reject(request.error); };
-  });
-}
-async function storeFile(file: File): Promise<void> {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction('files', 'readwrite');
-    transaction.objectStore('files').put(file, 'hd-ipa');
-    transaction.oncomplete = () => { db.close(); resolve(); };
-    transaction.onerror = () => { db.close(); reject(transaction.error); };
-    transaction.onabort = () => { db.close(); reject(transaction.error); };
-  });
-}
+
 function syncMute() {
   muteButton.textContent = muted ? '♪̸' : '♫';
   muteButton.title = muted ? 'Unmute music' : 'Mute music';
   muteButton.setAttribute('aria-label', muteButton.title);
   if (soundtrack) soundtrack.muted = muted;
 }
-async function load(file: File, shouldStore: boolean): Promise<boolean> {
+
+async function loadStoredBundle(bundle: StoredAssetBundle): Promise<boolean> {
+  const loadId = ++uiLoadId;
   setStatus('Getting the harbor ready…');
-  choose.disabled = true;
-  change.disabled = true;
-  input.disabled = true;
-  play.disabled = true;
-  continueShift.disabled = true;
+  setLoadControlsDisabled(true);
   try {
-    const loaded = await importIpa(file);
+    const loaded = await hydrateAssetBundle(bundle);
+    saveLevelForAssets(loaded.levelText);
+    if (loadId !== uiLoadId) return false;
+    publishReadyAssets(loaded);
+    return true;
+  } catch {
+    void deleteStoredBundle().catch(() => {});
+    return false;
+  } finally {
+    if (loadId === uiLoadId) {
+      setLoadControlsDisabled(false);
+    }
+  }
+}
+
+async function load(file: File, shouldStore: boolean): Promise<boolean> {
+  const loadId = ++uiLoadId;
+  setStatus('Getting the harbor ready…');
+  setLoadControlsDisabled(true);
+  try {
+    const { assets: loaded, bundle } = await importIpa(file);
     // Validate the level before replacing a playable game in memory or storage.
     saveLevelForAssets(loaded.levelText);
-    let saved = true;
+    if (loadId !== uiLoadId) return false;
+    const commitId = publishReadyAssets(loaded);
     if (shouldStore) {
-      try { await storeFile(file); } catch { saved = false; }
+      persistBundleInBackground(bundle, loadId, commitId);
     }
-    assets = loaded;
-    setStatus(saved ? 'Your game is ready. Let’s set sail!' : 'Ready to play! This device could not save the game files. You may need to add them again next time.');
-    choose.hidden = true;
-    play.hidden = false;
-    change.hidden = false;
-    refreshContinue();
     return true;
   } catch (error) {
+    if (loadId !== uiLoadId) return false;
     const message = error instanceof Error ? error.message : 'Could not read this file. Please try the Harbor Master HD IPA.';
     if (assets) {
       choose.hidden = true;
@@ -177,12 +203,10 @@ async function load(file: File, shouldStore: boolean): Promise<boolean> {
     }
     return false;
   } finally {
-    choose.disabled = false;
-    change.disabled = false;
-    input.disabled = false;
-    play.disabled = false;
-    continueShift.disabled = false;
-    input.value = '';
+    if (loadId === uiLoadId) {
+      setLoadControlsDisabled(false);
+      input.value = '';
+    }
   }
 }
 function showPause(title: string, text: string, gameOver = false) {
@@ -356,11 +380,13 @@ async function prepareGame(): Promise<void> {
   choose.hidden = true;
   setStatus('Getting the harbor ready…');
   try {
-    const saved = await readStored().catch(() => undefined);
-    if (saved && await load(saved, false)) return;
+    const stored = await readStoredAssets().catch(() => undefined);
+    if (stored?.bundle && await loadStoredBundle(stored.bundle)) return;
+    if (stored?.legacy && await load(stored.legacy, true)) return;
     const bundle = await fetchBundledGame();
     await load(bundle, true);
   } catch {
+    if (assets) return;
     choose.hidden = false;
     setStatus('Game files could not be loaded. Add your game files, or reconnect and try again.');
   }
