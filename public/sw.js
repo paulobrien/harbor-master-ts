@@ -3,6 +3,8 @@
 const CACHE = 'harbor-master-shell-v5-__SHELL_VERSION__';
 const ROOT = new URL('./', self.registration.scope);
 const SHELL = ROOT.href;
+// Worker chunks have no script tag in index.html. The build supplies their URLs.
+const SCRIPTS = /*__SHELL_SCRIPTS__*/ [];
 const appAsset = (url) => {
   if (url.origin !== ROOT.origin || !url.pathname.startsWith(ROOT.pathname)) return false;
   const path = url.pathname.slice(ROOT.pathname.length);
@@ -20,8 +22,9 @@ self.addEventListener('install', (event) => {
       const paths = [...html.matchAll(/(?:src|href)=["']([^"']+)["']/g)]
         .map(match => new URL(match[1], ROOT))
         .filter(appAsset);
-      const defaults = ['manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png']
-        .map(path => new URL(path, ROOT));
+      const defaults = ['manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', ...SCRIPTS]
+        .map(path => new URL(path, ROOT))
+        .filter(appAsset);
       const urls = [...new Set([...paths, ...defaults].map(url => url.href))];
       await Promise.all(urls.map(async (url) => {
         const asset = await fetch(url, { cache: 'reload' });

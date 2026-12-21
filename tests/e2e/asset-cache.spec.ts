@@ -88,6 +88,9 @@ for (const fault of ['legacy', 'version', 'image', 'level'] as const) {
     await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true);
     await inspectStorage(page, fault);
     await page.unroute(bundleUrl);
+    await page.addInitScript(() => {
+      File.prototype.arrayBuffer = async () => { throw new Error('Offline recovery should run in the worker'); };
+    });
     await context.setOffline(true);
     await page.reload();
     await play(page).click();

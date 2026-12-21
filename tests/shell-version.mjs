@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { versionShell } from '../tools/version-shell.mjs';
 
 const root = await mkdtemp(join(tmpdir(), 'harbor-shell-version-'));
-const worker = "const CACHE = 'harbor-master-shell-v5-__SHELL_VERSION__';";
+const worker = await readFile('public/sw.js', 'utf8');
 try {
   await mkdir(join(root, 'assets'));
   await mkdir(join(root, 'game'));
@@ -13,10 +13,14 @@ try {
     await writeFile(join(root, file), file);
   }
   await writeFile(join(root, 'assets', 'main.js'), 'first build');
+  await writeFile(join(root, 'assets', 'importer-worker-hash.js'), 'worker');
   await writeFile(join(root, 'game', 'private.zip'), 'not part of the app shell');
   await writeFile(join(root, 'sw.js'), worker);
   const first = await versionShell(root);
-  assert.match(await readFile(join(root, 'sw.js'), 'utf8'), new RegExp(first));
+  const generated = await readFile(join(root, 'sw.js'), 'utf8');
+  assert.match(generated, new RegExp(first));
+  assert.ok(generated.includes('"assets/importer-worker-hash.js"'), 'worker is available offline');
+  assert.ok(!generated.includes('private.zip'));
   await writeFile(join(root, 'sw.js'), worker);
   await writeFile(join(root, 'game', 'private.zip'), 'changed private bundle');
   assert.equal(await versionShell(root), first, 'game bundles do not change the shell version');
