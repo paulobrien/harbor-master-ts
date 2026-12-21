@@ -64,7 +64,7 @@ button{font:inherit;cursor:pointer;border:0}
 .score{font-size:11px;color:var(--color-game-muted);font-weight:800;white-space:nowrap}
 .score strong{color:var(--color-game-score);font-size:20px;margin-left:6px}
 .bar-actions{display:flex;gap:5px}
-.icon-button{display:inline-grid;place-items:center;flex:none;width:37px;height:36px;border-radius:7px;background:var(--color-game-control);color:var(--color-game-control-ink);font-size:20px;line-height:1}
+.icon-button{display:inline-grid;place-items:center;flex:none;width:37px;height:36px;border-radius:7px;border:1px solid var(--color-game-control-border);background:var(--color-game-control);color:var(--color-game-control-ink);font-size:20px;line-height:1}
 .icon-button:hover{background:var(--color-game-control-hover)}
 .icon-button:active{background:var(--color-game-bar)}
 .icon-button[aria-pressed="true"]{background:var(--color-game-accent);color:var(--color-game-bar)}

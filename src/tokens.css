@@ -22,7 +22,7 @@
   --color-action-ink: #092b35;
   --color-action-edge: #b76a33;
   --color-outline-ink: #245660;
-  --color-outline-border: #a8c0b8;
+  --color-outline-border: #5a7a75;
   --color-outline-hover: #e5ece1;
   --color-rule: #dce5d8;
   --color-stat: #154e56;
@@ -49,6 +49,7 @@
   --color-game-score: #fff4db;
   --color-game-accent: #f2a256;
   --color-game-control: #214b4f;
+  --color-game-control-border: #6d9a96;
   --color-game-control-hover: #2a625e;
   --color-game-control-ink: #e5efe2;
   --color-game-hint: #89a69b;

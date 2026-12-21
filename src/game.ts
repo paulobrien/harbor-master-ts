@@ -104,6 +104,13 @@ export function saveLevelForAssets(levelText: string): SaveLevel {
 
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
 const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(max, n));
+const SOLID_DASH: number[] = [];
+const INVALID_ROUTE_DASH = [10, 8];
+const UNROUTED_HULL_DASH = [5, 4];
+const ROUTE_CASING_COLOR = '#092b35';
+const ROUTE_VALID_COLOR = '#ffffff';
+const ROUTE_INVALID_COLOR = '#ff8b82';
+const CARGO_FALLBACK_COLORS = ['#ffbe39', '#aa50dc', '#56ccf2'];
 
 function insidePolygon(p: Point, polygon: Point[]): boolean {
   let inside = false;
@@ -637,19 +644,106 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
     }
   }
 
+  function drawCargoSymbol(x: number, y: number, type: number, radius: number, strokeWidth: number) {
+    ctx.save();
+    ctx.beginPath();
+    if (type === 0) {
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+    } else if (type === 1) {
+      ctx.moveTo(x, y - radius);
+      ctx.lineTo(x + radius, y + radius * 0.85);
+      ctx.lineTo(x - radius, y + radius * 0.85);
+      ctx.lineTo(x, y - radius);
+      ctx.closePath?.();
+    } else if (type === 2) {
+      const half = radius * 0.85;
+      ctx.moveTo(x - half, y - half);
+      ctx.lineTo(x + half, y - half);
+      ctx.lineTo(x + half, y + half);
+      ctx.lineTo(x - half, y + half);
+      ctx.lineTo(x - half, y - half);
+      ctx.closePath?.();
+    } else {
+      ctx.moveTo(x, y - radius);
+      ctx.lineTo(x + radius, y);
+      ctx.lineTo(x, y + radius);
+      ctx.lineTo(x - radius, y);
+      ctx.lineTo(x, y - radius);
+      ctx.closePath?.();
+    }
+    ctx.setLineDash(SOLID_DASH);
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = ROUTE_CASING_COLOR;
+    ctx.lineWidth = strokeWidth;
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawDocks() {
+    for (const dock of level.docks) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(dock.x, dock.y, 11, 0, Math.PI * 2);
+      ctx.setLineDash(SOLID_DASH);
+      ctx.fillStyle = CARGO_FALLBACK_COLORS[dock.cargo] ?? '#56ccf2';
+      ctx.strokeStyle = ROUTE_CASING_COLOR;
+      ctx.lineWidth = 2;
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+      drawCargoSymbol(dock.x, dock.y, dock.cargo, 5.5, 2);
+    }
+  }
+
   function drawPath(points: Point[], start: Point, valid: boolean) {
     if (!points.length) return;
+    const end = points[points.length - 1];
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(start.x, start.y);
     for (const p of points) ctx.lineTo(p.x, p.y);
-    // cBoat::drawPath uses a continuous translucent blue line for routes
-    // ending at a dock or map edge, and an opaque red line otherwise.
-    ctx.strokeStyle = valid ? 'rgba(166, 196, 227, .4)' : 'rgb(217, 85, 77)';
-    ctx.lineWidth = valid ? 4 : 3;
-    ctx.lineJoin = 'round'; ctx.lineCap = 'round';
-    ctx.setLineDash([]);
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    // Dark casing stroke ensures >= 3:1 boundary contrast over ocean water.
+    ctx.strokeStyle = ROUTE_CASING_COLOR;
+    ctx.lineWidth = valid ? 7 : 6;
+    ctx.setLineDash(SOLID_DASH);
     ctx.stroke();
+
+    // Inner stroke differentiates valid (solid) vs. invalid (dashed) without relying on color alone.
+    ctx.strokeStyle = valid ? ROUTE_VALID_COLOR : ROUTE_INVALID_COLOR;
+    ctx.lineWidth = valid ? 3.5 : 3;
+    ctx.setLineDash(valid ? SOLID_DASH : INVALID_ROUTE_DASH);
+    ctx.stroke();
+
+    // Endpoint shape reinforces route validity: solid ring for valid, cross for invalid.
+    ctx.setLineDash(SOLID_DASH);
+    if (valid) {
+      ctx.beginPath();
+      ctx.arc(end.x, end.y, 7, 0, Math.PI * 2);
+      ctx.strokeStyle = ROUTE_CASING_COLOR;
+      ctx.lineWidth = 5;
+      ctx.stroke();
+      ctx.strokeStyle = ROUTE_VALID_COLOR;
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+    } else {
+      const r = 6;
+      ctx.beginPath();
+      ctx.moveTo(end.x - r, end.y - r);
+      ctx.lineTo(end.x + r, end.y + r);
+      ctx.moveTo(end.x + r, end.y - r);
+      ctx.lineTo(end.x - r, end.y + r);
+      ctx.strokeStyle = ROUTE_CASING_COLOR;
+      ctx.lineWidth = 5;
+      ctx.stroke();
+      ctx.strokeStyle = ROUTE_INVALID_COLOR;
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
@@ -729,11 +823,11 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
     ctx.shadowColor = 'rgba(0, 21, 34, .55)';
     ctx.shadowBlur = 5;
     ctx.shadowOffsetY = 2;
+    const routed = ship.state !== 'sailing' || routeIsValid(ship, ship.path);
     if (assets.sprites.complete && assets.sprites.naturalWidth > 0) {
       // The native hull has a red unrouted frame and a grey routed frame;
       // an empty boat waiting at a dock also uses the grey frame.
       const sx = [0, 32, 76][ship.size];
-      const routed = ship.state !== 'sailing' || routeIsValid(ship, ship.path);
       const sy = routed ? [16, 18, 22][ship.size] : 0;
       ctx.drawImage(assets.sprites, sx, sy, length, height, -length / 2, -height / 2, length, height);
     } else {
@@ -741,6 +835,22 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
       ctx.beginPath(); ctx.ellipse(0, 0, length / 2, height / 2, 0, 0, Math.PI * 2); ctx.fill();
     }
     ctx.shadowColor = 'transparent';
+    if (!routed) {
+      // Non-color unrouted marker so unrouted and routed boats do not rely solely on red vs. grey hulls.
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(0, 0, length / 2 + 2.5, height / 2 + 2.5, 0, 0, Math.PI * 2);
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = ROUTE_CASING_COLOR;
+      ctx.lineWidth = 3.5;
+      ctx.setLineDash(SOLID_DASH);
+      ctx.stroke();
+      ctx.strokeStyle = ROUTE_VALID_COLOR;
+      ctx.lineWidth = 2;
+      ctx.setLineDash(UNROUTED_HULL_DASH);
+      ctx.stroke();
+      ctx.restore();
+    }
     if (ship.cargo) {
       // Cargo is a 16 × 16 child sprite positioned along the native hull.
       const positions = [[-2], [2, -7], [0, -9, -18, -27]][ship.size];
@@ -753,9 +863,10 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
         if (source && assets.sprites.complete && assets.sprites.naturalWidth >= source[0] + 16 && assets.sprites.naturalHeight >= source[1] + 16) {
           ctx.drawImage(assets.sprites, source[0], source[1], 16, 16, x - 8, -8, 16, 16);
         } else {
-          ctx.fillStyle = type === 0 ? '#ffbe39' : '#aa50dc';
+          ctx.fillStyle = CARGO_FALLBACK_COLORS[type] ?? '#56ccf2';
           ctx.fillRect(x - 3.5, -5, 7, 10);
         }
+        drawCargoSymbol(x, 0, type, 3.2, 1.5);
       }
     }
     ctx.restore();
@@ -768,6 +879,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
     } else {
       ctx.fillStyle = '#147aa4'; ctx.fillRect(0, 0, level.width, level.height);
     }
+    drawDocks();
     for (const ship of ships) {
       if (![...routes.values()].some(route => route.ship === ship)) drawPath(ship.path, ship, routeIsValid(ship, ship.path));
     }

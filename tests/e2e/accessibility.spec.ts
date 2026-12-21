@@ -156,3 +156,75 @@ test('home actions and game controls remain within narrow viewports', async ({ p
   await page.getByRole('button', { name: 'Pause', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Paused' })).toBeVisible();
 });
+
+async function borderAndGlyphContrast(control: Locator, surface: string) {
+  return control.evaluate((element, surfaceSelector) => {
+    const style = getComputedStyle(element);
+    const surfaceBg = getComputedStyle(document.querySelector(surfaceSelector)!).backgroundColor;
+    const luminance = (color: string) => {
+      const channels = color.match(/[\d.]+/g)!.slice(0, 3).map(Number).map(value => {
+        const channel = value / 255;
+        return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+      });
+      return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+    };
+    const ratio = (a: string, b: string) => {
+      const l1 = luminance(a);
+      const l2 = luminance(b);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    return {
+      borderWidth: parseFloat(style.borderTopWidth),
+      borderStyle: style.borderTopStyle,
+      borderContrast: ratio(style.borderTopColor, surfaceBg),
+      glyphContrast: ratio(style.color, style.backgroundColor.startsWith('rgba(0, 0, 0, 0)') ? surfaceBg : style.backgroundColor),
+    };
+  }, surface);
+}
+
+test('outline and toolbar icon button boundaries meet 3:1 non-text contrast', async ({ page }) => {
+  await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({
+    status: 200, contentType: 'application/zip', body: syntheticGame(),
+  }));
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: /Play Treasure Island/ })).toBeVisible();
+
+  const settingsBtn = page.locator('#welcome-settings');
+  const settingsMetrics = await borderAndGlyphContrast(settingsBtn, '.welcome');
+  expect(settingsMetrics.borderWidth).toBeGreaterThanOrEqual(1);
+  expect(settingsMetrics.borderStyle).toBe('solid');
+  expect(settingsMetrics.borderContrast).toBeGreaterThanOrEqual(3);
+  expect(settingsMetrics.glyphContrast).toBeGreaterThanOrEqual(4.5);
+
+  // Check #install when shown
+  await page.locator('#install').evaluate(el => { (el as HTMLElement).hidden = false; });
+  const installMetrics = await borderAndGlyphContrast(page.locator('#install'), '.welcome');
+  expect(installMetrics.borderContrast).toBeGreaterThanOrEqual(3);
+
+  // Check #play when styled as .button-outline (as happens when a saved shift exists)
+  await page.locator('#play').evaluate(el => { el.classList.remove('button-primary'); el.classList.add('button-outline'); });
+  const playOutlineMetrics = await borderAndGlyphContrast(page.locator('#play'), '.welcome');
+  expect(playOutlineMetrics.borderContrast).toBeGreaterThanOrEqual(3);
+
+  await page.locator('#play').click();
+  await expect(page.locator('#game-screen')).toBeVisible();
+
+  const iconButtons = page.locator('.game-bar .icon-button');
+  const count = await iconButtons.count();
+  expect(count).toBeGreaterThan(0);
+  for (let i = 0; i < count; i++) {
+    const metrics = await borderAndGlyphContrast(iconButtons.nth(i), '.game-bar');
+    expect(metrics.borderWidth).toBeGreaterThanOrEqual(1);
+    expect(metrics.borderStyle).toBe('solid');
+    expect(metrics.borderContrast).toBeGreaterThanOrEqual(3);
+    expect(metrics.glyphContrast).toBeGreaterThanOrEqual(4.5);
+  }
+
+  // Check #restart (.button-outline) in the pause overlay card
+  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Paused' })).toBeVisible();
+  const restartMetrics = await borderAndGlyphContrast(page.locator('#restart'), '.overlay-card');
+  expect(restartMetrics.borderWidth).toBeGreaterThanOrEqual(1);
+  expect(restartMetrics.borderContrast).toBeGreaterThanOrEqual(3);
+  expect(restartMetrics.glyphContrast).toBeGreaterThanOrEqual(4.5);
+});
