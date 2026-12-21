@@ -51,6 +51,7 @@ test('home and settings text meets contrast requirements', async ({ page }) => {
   await expect(page.getByRole('button', { name: /Add game files/ })).toBeVisible();
   await expect(page.getByRole('status').first()).toContainText('Add your game files');
   await expect(page.getByLabel('Treasure Island statistics')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Treasure Island statistics' })).toBeVisible();
   await expectReadableText(page);
   await page.getByRole('button', { name: /Settings/ }).click();
   await expect(page.getByRole('dialog', { name: 'Settings' })).toBeVisible();
@@ -64,11 +65,88 @@ test('game and pause controls meet contrast requirements', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: /Play Treasure Island/ }).click();
   await expectReadableText(page);
+  await page.getByRole('button', { name: 'Mute music' }).click();
+  await page.getByRole('button', { name: 'Mute sound effects' }).click();
   await page.getByRole('button', { name: 'Fast forward' }).click();
   await expectReadableText(page);
   await page.getByRole('button', { name: 'Pause', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Paused' })).toBeVisible();
   await expectReadableText(page);
+});
+
+test('toolbar toggles expose aria-pressed, hide decorative glyphs, and stay synchronized', async ({ page }) => {
+  await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({
+    status: 200, contentType: 'application/zip', body: syntheticGame(),
+  }));
+  await page.goto('/');
+  await expect(page.getByRole('region', { name: 'Treasure Island statistics' })).toHaveCount(0);
+  await page.getByRole('button', { name: /Play Treasure Island/ }).click();
+
+  const mute = page.getByRole('button', { name: 'Mute music' });
+  const effects = page.getByRole('button', { name: 'Mute sound effects' });
+  const fullscreen = page.getByRole('button', { name: 'Toggle fullscreen' });
+  const fastForward = page.getByRole('button', { name: 'Fast forward' });
+  const pause = page.getByRole('button', { name: 'Pause', exact: true });
+
+  for (const toggle of [mute, effects, fullscreen, fastForward, pause]) {
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    await expect(toggle.locator('[aria-hidden="true"]')).toHaveCount(1);
+  }
+  await expect(mute.locator('span[aria-hidden="true"]')).toHaveText('♫');
+  await expect(effects.locator('span[aria-hidden="true"]')).toHaveText('◖))');
+  await expect(fullscreen.locator('span[aria-hidden="true"]')).toHaveText('⛶');
+  await expect(pause.locator('span[aria-hidden="true"]')).toHaveText('Ⅱ');
+
+  await mute.click();
+  await expect(mute).toHaveAttribute('aria-pressed', 'true');
+  await expect(mute).toHaveAttribute('aria-label', 'Mute music');
+  await expect(mute.locator('span[aria-hidden="true"]')).toHaveText('♪̸');
+  await mute.click();
+  await expect(mute).toHaveAttribute('aria-pressed', 'false');
+  await expect(mute.locator('span[aria-hidden="true"]')).toHaveText('♫');
+
+  await effects.click();
+  await expect(effects).toHaveAttribute('aria-pressed', 'true');
+  await expect(effects).toHaveAttribute('aria-label', 'Mute sound effects');
+  await expect(effects.locator('span[aria-hidden="true"]')).toHaveText('◖×');
+  await effects.click();
+  await expect(effects).toHaveAttribute('aria-pressed', 'false');
+  await expect(effects.locator('span[aria-hidden="true"]')).toHaveText('◖))');
+
+  await page.evaluate(() => {
+    let active: Element | null = null;
+    Object.defineProperty(document, 'fullscreenElement', {
+      configurable: true,
+      get: () => active,
+    });
+    document.documentElement.requestFullscreen = async () => {
+      active = document.documentElement;
+      document.dispatchEvent(new Event('fullscreenchange'));
+    };
+    document.exitFullscreen = async () => {
+      active = null;
+      document.dispatchEvent(new Event('fullscreenchange'));
+    };
+  });
+  await fullscreen.click();
+  await expect(fullscreen).toHaveAttribute('aria-pressed', 'true');
+  await expect(fullscreen).toHaveAttribute('aria-label', 'Toggle fullscreen');
+  await expectReadableText(page);
+  await page.evaluate(() => {
+    void document.exitFullscreen();
+  });
+  await expect(fullscreen).toHaveAttribute('aria-pressed', 'false');
+
+  await pause.click();
+  await expect(pause).toHaveAttribute('aria-pressed', 'true');
+  await expect(pause).toHaveAttribute('aria-label', 'Pause');
+  await page.getByRole('button', { name: 'Resume' }).click();
+  await expect(pause).toHaveAttribute('aria-pressed', 'false');
+
+  await pause.click();
+  await expect(pause).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: 'Back to harbor' }).click();
+  await expect(page.locator('#pause')).toHaveAttribute('aria-pressed', 'false');
 });
 
 test('keyboard focus is visible on home controls and settings inputs', async ({ page }) => {
