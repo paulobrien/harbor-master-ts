@@ -1,4 +1,5 @@
-import { importIpa, type GameAssets } from './importer';
+import { hydrateAssetBundle, importIpaWithBundle, type GameAssets, type StoredAssetBundle } from './importer';
+import { readStoredArchive, readStoredBundle, storeArchive, storeAssetBundle } from './asset-store';
 import { fetchBundledGame } from './bundled';
 import { createGame, saveLevelForAssets, type GameController } from './game';
 import { readShiftSave, writeShiftSave, clearShiftSave, type ShiftSave } from './shift-save';
@@ -194,32 +195,7 @@ function showStats(stats: ShiftStats = readShiftStats(localStore)) {
   $<HTMLElement>('#total-cargo').textContent = String(stats.totalCargo);
 }
 showStats();
-function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open('harbor-master-standalone', 1);
-    request.onupgradeneeded = () => request.result.createObjectStore('files');
-    request.onerror = () => reject(request.error);
-    request.onsuccess = () => resolve(request.result);
-  });
-}
-async function readStored(): Promise<File | undefined> {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const request = db.transaction('files', 'readonly').objectStore('files').get('hd-ipa');
-    request.onsuccess = () => { db.close(); resolve(request.result as File | undefined); };
-    request.onerror = () => { db.close(); reject(request.error); };
-  });
-}
-async function storeFile(file: File): Promise<void> {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction('files', 'readwrite');
-    transaction.objectStore('files').put(file, 'hd-ipa');
-    transaction.oncomplete = () => { db.close(); resolve(); };
-    transaction.onerror = () => { db.close(); reject(transaction.error); };
-    transaction.onabort = () => { db.close(); reject(transaction.error); };
-  });
-}
+
 function syncMute() {
   setToggleState(muteButton, muted, {
     glyph: muted ? '♪̸' : '♫',
@@ -228,52 +204,87 @@ function syncMute() {
   if (soundtrack) soundtrack.muted = muted;
 }
 syncMute();
-async function load(file: File, shouldStore: boolean): Promise<boolean> {
+
+let loadId = 0;
+let pendingWrite = Promise.resolve();
+
+function setLoadControlsDisabled(disabled: boolean) {
+  for (const control of [choose, change, input, play, continueShift]) control.disabled = disabled;
+}
+
+function publishReadyAssets(loaded: GameAssets) {
+  saveLevelForAssets(loaded.levelText);
+  assets = loaded;
+  setStatus('Your game is ready. Let’s set sail!');
+  choose.hidden = true;
+  play.hidden = false;
+  change.hidden = false;
+  refreshContinue();
+}
+
+function persistInBackground(file: File, bundle: StoredAssetBundle, id: number, revision?: number) {
+  // Serialize replacements without holding the Play button behind disk I/O.
+  pendingWrite = pendingWrite.then(async () => {
+    const current = revision ?? await storeArchive(file);
+    await storeAssetBundle(bundle, current).catch(() => {
+      // Only the speed-up was lost. The archive is already available offline.
+    });
+  }).catch(() => {
+    if (id === loadId) {
+      setStatus('Ready to play! This device could not save the game files. You may need to add them again next time.');
+    }
+  });
+}
+
+async function load(file?: File) {
+  const id = ++loadId;
   setStatus('Getting the harbor ready…');
-  choose.disabled = true;
-  change.disabled = true;
-  input.disabled = true;
-  play.disabled = true;
-  continueShift.disabled = true;
+  setLoadControlsDisabled(true);
   try {
-    const loaded = await importIpa(file);
-    // Validate the level before replacing a playable game in memory or storage.
-    saveLevelForAssets(loaded.levelText);
-    let saved = true;
-    if (shouldStore) {
-      try { await storeFile(file); } catch { saved = false; }
+    if (!file) {
+      const cached = await readStoredBundle().catch(() => undefined);
+      if (id !== loadId) return;
+      if (cached) {
+        try {
+          const loaded = await hydrateAssetBundle(cached);
+          if (id === loadId) publishReadyAssets(loaded);
+          return;
+        } catch { /* Recover unreadable images or invalid levels from the local archive. */ }
+      }
+
+      const saved = await readStoredArchive().catch(() => undefined);
+      if (id !== loadId) return;
+      if (saved) {
+        try {
+          const { assets: loaded, bundle } = await importIpaWithBundle(saved.file);
+          if (id !== loadId) return;
+          publishReadyAssets(loaded);
+          persistInBackground(saved.file, bundle, id, saved.revision);
+          return;
+        } catch { /* Try a deployment bundle if the archive itself is unusable. */ }
+      }
+      file = await fetchBundledGame().catch(() => {
+        throw new Error('Game files could not be loaded. Add your game files, or reconnect and try again.');
+      });
+      if (id !== loadId) return;
     }
-    assets = loaded;
-    setStatus(saved ? 'Your game is ready. Let’s set sail!' : 'Ready to play! This device could not save the game files. You may need to add them again next time.');
-    choose.hidden = true;
-    play.hidden = false;
-    change.hidden = false;
-    refreshContinue();
-    return true;
+    const { assets: loaded, bundle } = await importIpaWithBundle(file);
+    if (id !== loadId) return;
+    publishReadyAssets(loaded);
+    persistInBackground(file, bundle, id);
   } catch (error) {
+    if (id !== loadId) return;
     const message = error instanceof Error ? error.message : 'Could not read this file. Please try the Harbor Master HD IPA.';
-    if (assets) {
-      choose.hidden = true;
-      change.hidden = false;
-      play.hidden = false;
-      refreshContinue();
-      setStatus(`${message} Your previous game is still available.`);
-    } else {
-      savedShift = null;
-      continueShift.hidden = true;
-      choose.hidden = false;
-      change.hidden = true;
-      play.hidden = true;
-      setStatus(message);
-    }
-    return false;
+    choose.hidden = !!assets;
+    change.hidden = !assets;
+    play.hidden = !assets;
+    refreshContinue();
+    setStatus(assets ? `${message} Your previous game is still available.` : message);
   } finally {
-    choose.disabled = false;
-    change.disabled = false;
-    input.disabled = false;
-    play.disabled = false;
-    continueShift.disabled = false;
-    input.value = '';
+    if (id === loadId) {
+      setLoadControlsDisabled(false);
+      input.value = '';
+    }
   }
 }
 function closeOverlay() {
@@ -378,7 +389,7 @@ function begin(restoreShift: ShiftSave | null = null) {
   controller.start();
   screen.focus();
 }
-input.addEventListener('change', () => { const file = input.files?.[0]; if (file) void load(file, true); });
+input.addEventListener('change', () => { const file = input.files?.[0]; if (file) void load(file); });
 choose.addEventListener('click', () => input.click());
 change.addEventListener('click', () => input.click());
 play.addEventListener('click', () => {
@@ -503,17 +514,4 @@ install.addEventListener('click', async () => {
 });
 window.addEventListener('appinstalled', () => { install.hidden = true; installPrompt = undefined; });
 if ('serviceWorker' in navigator) window.addEventListener('load', () => { void navigator.serviceWorker.register('./sw.js').catch(() => {}); });
-async function prepareGame(): Promise<void> {
-  choose.hidden = true;
-  setStatus('Getting the harbor ready…');
-  try {
-    const saved = await readStored().catch(() => undefined);
-    if (saved && await load(saved, false)) return;
-    const bundle = await fetchBundledGame();
-    await load(bundle, true);
-  } catch {
-    choose.hidden = false;
-    setStatus('Game files could not be loaded. Add your game files, or reconnect and try again.');
-  }
-}
-void prepareGame();
+void load();

@@ -2,9 +2,17 @@ import { Inflate } from 'fflate';
 
 export type TextureSource = HTMLImageElement | HTMLCanvasElement;
 
-/** Decode Apple's CgBI-optimised PNG into a drawable browser texture.
+export type DecodedPngData = Blob | {
+  width: number;
+  height: number;
+  rgba: Uint8ClampedArray<ArrayBuffer>;
+};
+
+export const MAX_PNG_PIXELS = 16_000_000;
+
+/** Prepare Apple artwork without a DOM. Ordinary PNGs use the browser's native decoder.
  * The game stores colour bytes in premultiplied BGRA order and raw DEFLATE. */
-export async function decodeApplePng(bytes: Uint8Array): Promise<TextureSource> {
+export function decodeApplePngData(bytes: Uint8Array): DecodedPngData {
   const sig = [137, 80, 78, 71, 13, 10, 26, 10];
   if (!sig.every((b, i) => bytes[i] === b)) throw new Error('Invalid PNG image');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -24,8 +32,8 @@ export async function decodeApplePng(bytes: Uint8Array): Promise<TextureSource> 
     off += len + 12;
     if (type === 'IEND') break;
   }
-  if (!width || !height || width * height > 16000000) throw new Error('PNG has unsupported dimensions');
-  if (!apple) return loadImage(new Blob([bytes as BlobPart], { type: 'image/png' }));
+  if (!width || !height || width * height > MAX_PNG_PIXELS) throw new Error('PNG has unsupported dimensions');
+  if (!apple) return new Blob([bytes as BlobPart], { type: 'image/png' });
   if (depth !== 8 || colour !== 6 || (interlace !== 0 && interlace !== 1)) {
     throw new Error('Unsupported Apple PNG colour format');
   }
@@ -93,6 +101,16 @@ export async function decodeApplePng(bytes: Uint8Array): Promise<TextureSource> 
       previous = row;
     }
   }
+  return { width, height, rgba };
+}
+
+export async function decodeApplePng(bytes: Uint8Array): Promise<TextureSource> {
+  return textureFromData(decodeApplePngData(bytes));
+}
+
+export async function textureFromData(data: DecodedPngData): Promise<TextureSource> {
+  if (data instanceof Blob) return loadImage(data);
+  const { width, height, rgba } = data;
   const canvas = document.createElement('canvas'); canvas.width = width; canvas.height = height;
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas is unavailable');

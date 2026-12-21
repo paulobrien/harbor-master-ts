@@ -31,6 +31,8 @@ The repository and standard build contain no original game files. Use your own c
 
 Once a game is loaded, **Choose a different game file** lets you replace it. An unreadable file or a level without usable docks is rejected before the existing game is replaced. If the browser cannot save the files, the current session can still play and the app explains that the files may need to be added again. Browser storage can be cleared or evicted, and files and progress do not sync between devices.
 
+The app keeps the imported archive for offline recovery and caches prepared artwork, audio and level data in IndexedDB to speed up later launches. Play becomes available while the files are being saved. If the cache is missing, outdated or unreadable, the app rebuilds it from the saved archive before trying the network. When storage space is limited, the archive takes priority over the cache.
+
 Never commit an IPA, original game data or generated asset bundles. The local `/public/game/` directory and `*.ipa` are ignored by Git. The standard `npm run build` produces the app shell without game files, even when a bundle has been staged locally.
 
 ### Optional deployment bundle

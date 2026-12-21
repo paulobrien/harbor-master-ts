@@ -1,5 +1,5 @@
 import { Unzip, UnzipInflate, UnzipPassThrough, type UnzipFile } from 'fflate';
-import { decodeApplePng, type TextureSource } from './png';
+import { decodeApplePngData, textureFromData, type DecodedPngData, type TextureSource } from './png';
 
 export interface GameAssets {
   background: TextureSource;
@@ -7,6 +7,34 @@ export interface GameAssets {
   music: Blob;
   sounds: Record<string, Blob>;
   levelText: string;
+}
+
+export const ASSET_BUNDLE_VERSION = 1;
+
+export interface StoredAssetBundle {
+  version: number;
+  background: DecodedPngData;
+  sprites: DecodedPngData;
+  music: Blob;
+  sounds: Record<string, Blob>;
+  levelText: string;
+}
+
+export async function hydrateAssetBundle(bundle: StoredAssetBundle): Promise<GameAssets> {
+  const [background, sprites] = await Promise.all([
+    textureFromData(bundle.background), textureFromData(bundle.sprites),
+  ]);
+  const { levelText, music, sounds } = bundle;
+  return { background, sprites, levelText, music, sounds };
+}
+
+export async function importIpaWithBundle(file: File) {
+  const bundle = await extractIpaArchive(file);
+  return { assets: await hydrateAssetBundle(bundle), bundle };
+}
+
+export async function importIpa(file: File): Promise<GameAssets> {
+  return (await importIpaWithBundle(file)).assets;
 }
 
 const MiB = 1024 * 1024;
@@ -146,7 +174,7 @@ function extractIpaEntries(archiveBytes: Uint8Array): Record<string, Uint8Array>
 }
 
 /** Read an original Harbor Master HD IPA entirely on this device. */
-export async function importIpa(file: File): Promise<GameAssets> {
+async function extractIpaArchive(file: File): Promise<StoredAssetBundle> {
   if (file.size > MAX_IPA_BYTES) throw new Error('This file is too large to be a supported game IPA.');
   let files: Record<string, Uint8Array>;
   try {
@@ -161,10 +189,8 @@ export async function importIpa(file: File): Promise<GameAssets> {
     return files[key];
   };
   const levelText = new TextDecoder().decode(find('hmhd0001.lvl'));
-  const [background, sprites] = await Promise.all([
-    decodeApplePng(find('hmhd0001-texture.png')),
-    decodeApplePng(find('spritesTexture.png')),
-  ]);
+  const background = decodeApplePngData(find('hmhd0001-texture.png'));
+  const sprites = decodeApplePngData(find('spritesTexture.png'));
   const sounds: Record<string, Blob> = {};
   for (const [name, data] of Object.entries(files)) {
     if (!name.toLowerCase().endsWith('.caf')) continue;
@@ -177,7 +203,7 @@ export async function importIpa(file: File): Promise<GameAssets> {
     }
   }
   const music = new Blob([new Uint8Array(find('HarborMasterSeagulls.mp3'))], { type: 'audio/mpeg' });
-  return { background, sprites, music, sounds, levelText };
+  return { version: ASSET_BUNDLE_VERSION, background, sprites, music, sounds, levelText };
 }
 
 /** Convert the game's uncompressed Core Audio files to WAV for browser playback. */
