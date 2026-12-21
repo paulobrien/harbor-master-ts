@@ -1,4 +1,5 @@
 import type { GameAssets } from './importer';
+import type { TextureSource } from './png';
 import { nativeTouchSegment, sampleNativeCurve } from './curves';
 import { chooseBoatSize, chooseSpawnCandidate } from './spawn';
 import { advancePressure, initialPressure, parsePressureConfig, recordSuccessfulSpawn } from './stress';
@@ -698,8 +699,15 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
     ctx.restore();
   }
 
+  function textureReady(texture: TextureSource, minWidth: number, minHeight = 0): boolean {
+    if ('naturalWidth' in texture) {
+      return texture.complete && texture.naturalWidth >= minWidth && (minHeight <= 0 || texture.naturalHeight >= minHeight);
+    }
+    return texture.width >= minWidth && texture.height >= minHeight;
+  }
+
   function drawWakes() {
-    if (!assets.sprites.complete || !(assets.sprites.naturalWidth >= 175 && assets.sprites.naturalHeight >= 44)) return;
+    if (!textureReady(assets.sprites, 175, 44)) return;
     for (const wake of wakes.values()) for (const segment of wake.segments) {
       const progress = segment.age / wakeLifetimes[segment.size];
       const scale = Math.max(0, wakeScales[segment.size] - progress);
@@ -716,7 +724,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
   }
 
   function drawRouteFlash() {
-    if (!routeFlash || !assets.sprites.complete || !(assets.sprites.naturalWidth >= 32 && assets.sprites.naturalHeight >= 128)) return;
+    if (!routeFlash || !textureReady(assets.sprites, 32, 128)) return;
     // The HD app uses the atlas's soft 32 × 32 white sprite, starting at
     // 75% opacity and triple size, then fades and shrinks it over 0.375 s.
     const scale = 3 - routeFlash.age * 2;
@@ -736,7 +744,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
   }
 
   function drawWarning(ship: Ship) {
-    if (!ship.warning || !assets.sprites.complete || !(assets.sprites.naturalWidth >= 162 && assets.sprites.naturalHeight >= 96)) return;
+    if (!ship.warning || !textureReady(assets.sprites, 162, 96)) return;
     const widths = [37, 50, 75];
     const offsets = [0, -4, -10];
     const width = widths[ship.size];
@@ -755,7 +763,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
     ctx.save();
     ctx.translate(ship.x + Math.cos(ship.angle) * distance, ship.y + Math.sin(ship.angle) * distance);
     ctx.rotate(ship.angle);
-    if (assets.sprites.complete && assets.sprites.naturalWidth >= 71 && assets.sprites.naturalHeight >= 63) {
+    if (textureReady(assets.sprites, 71, 63)) {
       // The controller places this 37 × 27 arrow ahead of a spawning boat.
       ctx.drawImage(assets.sprites, 34, 36, 37, 27, -18.5, -13.5, 37, 27);
     } else {
@@ -774,7 +782,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
     ctx.shadowColor = 'rgba(0, 21, 34, .55)';
     ctx.shadowBlur = 5;
     ctx.shadowOffsetY = 2;
-    if (assets.sprites.complete && assets.sprites.naturalWidth > 0) {
+    if (textureReady(assets.sprites, 1)) {
       // The native hull has a red unrouted frame and a grey routed frame;
       // an empty boat waiting at a dock also uses the grey frame.
       const sx = [0, 32, 76][ship.size];
@@ -795,7 +803,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
         if (type === null) continue;
         const x = positions[i];
         const source = [[0, 32], [16, 32], [0, 48]][type];
-        if (source && assets.sprites.complete && assets.sprites.naturalWidth >= source[0] + 16 && assets.sprites.naturalHeight >= source[1] + 16) {
+        if (source && textureReady(assets.sprites, source[0] + 16, source[1] + 16)) {
           ctx.drawImage(assets.sprites, source[0], source[1], 16, 16, x - 8, -8, 16, 16);
         } else {
           ctx.fillStyle = type === 0 ? '#ffbe39' : '#aa50dc';
@@ -808,7 +816,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
 
   function render() {
     ctx.clearRect(0, 0, level.width, level.height);
-    if (assets.background.complete && assets.background.naturalWidth > 0) {
+    if (textureReady(assets.background, 1)) {
       ctx.drawImage(assets.background, 0, 0, level.width, level.height);
     } else {
       ctx.fillStyle = '#147aa4'; ctx.fillRect(0, 0, level.width, level.height);

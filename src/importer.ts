@@ -1,9 +1,9 @@
 import { unzipSync } from 'fflate';
-import { decodeApplePng } from './png';
+import { decodeApplePng, type TextureSource } from './png';
 
 export interface GameAssets {
-  background: HTMLImageElement;
-  sprites: HTMLImageElement;
+  background: TextureSource;
+  sprites: TextureSource;
   music: Blob;
   sounds: Record<string, Blob>;
   levelText: string;
