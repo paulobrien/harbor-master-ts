@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 
 const dir=await mkdtemp(join(tmpdir(),'harbor-mixed-cargo-'));
 try {
-  let source=await readFile('src/game.ts','utf8');
+  let source=(await readFile('src/game.ts','utf8')).replace(/\r\n/g,'\n');
   const marker='  reset();\n  render();\n  return {';
   assert.ok(source.includes(marker));
   source=source.replace(marker,`  reset();\n  render();\n  (globalThis as any).__mixed = {level,update,render,reset,spawn,getShips:()=>ships,getPacing:()=>activePacing,stopSpawns:()=>{pressure={...pressure,phase:0,threshold:1000,spawnElapsed:0};activePacing={...activePacing,interval:9999}},push:(s:any)=>{ships.push(s);nextId=Math.max(nextId,s.id+1)},finishRest:(n:number)=>{score=n;pressure={phase:3,phaseElapsed:2,spawnElapsed:0,threshold:.3}}};\n  return {`);

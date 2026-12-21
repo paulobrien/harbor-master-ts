@@ -22,7 +22,7 @@ try {
 }
 const dir=await mkdtemp(join(tmpdir(),'harbor-real-session-'));
 try {
-  let source=await readFile('src/game.ts','utf8');
+  let source=(await readFile('src/game.ts','utf8')).replace(/\r\n/g,'\n');
   const marker='  reset();\n  render();\n  return {';
   assert.ok(source.includes(marker),'game test seam exists');
   source=`export {readShiftSave,writeShiftSave} from './shift-save';\n`+source;
