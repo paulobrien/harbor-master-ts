@@ -1,8 +1,10 @@
 import { inflateSync } from 'fflate';
 
-/** Decode Apple's CgBI-optimised PNG into an ordinary browser image.
+export type TextureSource = HTMLImageElement | HTMLCanvasElement;
+
+/** Decode Apple's CgBI-optimised PNG into a drawable browser texture.
  * The game stores colour bytes in premultiplied BGRA order and raw DEFLATE. */
-export async function decodeApplePng(bytes: Uint8Array): Promise<HTMLImageElement> {
+export async function decodeApplePng(bytes: Uint8Array): Promise<TextureSource> {
   const sig = [137, 80, 78, 71, 13, 10, 26, 10];
   if (!sig.every((b, i) => bytes[i] === b)) throw new Error('Invalid PNG image');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -77,8 +79,7 @@ export async function decodeApplePng(bytes: Uint8Array): Promise<HTMLImageElemen
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas is unavailable');
   ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
-  const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob(b => b ? resolve(b) : reject(new Error('Could not convert game artwork')), 'image/png'));
-  return loadImage(blob);
+  return canvas;
 }
 
 function loadImage(blob: Blob): Promise<HTMLImageElement> {
