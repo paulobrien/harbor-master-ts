@@ -1,11 +1,14 @@
-import { inflateSync } from 'fflate';
+import { Inflate } from 'fflate';
+
+export type TextureSource = HTMLImageElement | HTMLCanvasElement;
 
 export type DecodedPngData =
   | { kind: 'rgba'; width: number; height: number; rgba: Uint8ClampedArray<ArrayBuffer> }
   | { kind: 'png'; bytes: Uint8Array<ArrayBuffer> };
 
-/** Parse and decode Apple's CgBI-optimised PNG into raw RGBA pixels without DOM dependencies.
- * Ordinary PNGs are returned as passthrough bytes. */
+/** Parse and decode Apple's CgBI-optimised PNG without DOM dependencies so it can
+ * run in a Web Worker. The game stores colour bytes in premultiplied BGRA order
+ * and raw DEFLATE. Ordinary PNGs are returned as owned PNG bytes for browser decode. */
 export function decodeApplePngData(bytes: Uint8Array): DecodedPngData {
   const sig = [137, 80, 78, 71, 13, 10, 26, 10];
   if (!sig.every((b, i) => bytes[i] === b)) throw new Error('Invalid PNG image');
@@ -19,6 +22,7 @@ export function decodeApplePngData(bytes: Uint8Array): DecodedPngData {
     const start = off + 8;
     if (type === 'CgBI') apple = true;
     if (type === 'IHDR') {
+      if (len < 13) throw new Error('Invalid PNG image');
       width = view.getUint32(start); height = view.getUint32(start + 4);
       depth = bytes[start + 8]; colour = bytes[start + 9]; interlace = bytes[start + 12];
     } else if (type === 'IDAT') chunks.push(bytes.subarray(start, start + len));
@@ -26,22 +30,34 @@ export function decodeApplePngData(bytes: Uint8Array): DecodedPngData {
     if (type === 'IEND') break;
   }
   if (!width || !height || width * height > 16000000) throw new Error('PNG has unsupported dimensions');
-  if (!apple) {
-    const owned = bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-      ? (bytes as Uint8Array<ArrayBuffer>)
-      : new Uint8Array(bytes);
-    return { kind: 'png', bytes: owned };
-  }
+  if (!apple) return { kind: 'png', bytes: new Uint8Array(bytes) };
   if (depth !== 8 || colour !== 6 || (interlace !== 0 && interlace !== 1)) {
     throw new Error('Unsupported Apple PNG colour format');
+  }
+  // Adam7 pass geometry; for ordinary PNGs use one full-image pass.
+  const passes = interlace ? [[0,0,8,8],[4,0,8,8],[0,4,4,8],[2,0,4,4],[0,2,2,4],[1,0,2,2],[0,1,1,2]] : [[0,0,1,1]];
+  let expectedBytes = 0;
+  for (const [x0, y0, dx, dy] of passes) {
+    const w = Math.max(0, Math.ceil((width - x0) / dx));
+    const h = Math.max(0, Math.ceil((height - y0) / dy));
+    if (w && h) expectedBytes += h * (1 + w * 4);
   }
   const total = chunks.reduce((n, chunk) => n + chunk.length, 0);
   const compressed = new Uint8Array(total); let chunkOffset = 0;
   for (const chunk of chunks) { compressed.set(chunk, chunkOffset); chunkOffset += chunk.length; }
-  const decoded = inflateSync(compressed);
+  const decoded = new Uint8Array(expectedBytes);
+  let written = 0;
+  const inflater = new Inflate(chunk => {
+    if (written + chunk.length > expectedBytes) throw new Error('Apple PNG exceeds expected size');
+    decoded.set(chunk, written);
+    written += chunk.length;
+  });
+  for (let offset = 0; offset < compressed.length; offset += 256) {
+    const end = Math.min(offset + 256, compressed.length);
+    inflater.push(compressed.subarray(offset, end), end === compressed.length);
+  }
+  if (written < expectedBytes) throw new Error('Incomplete Apple PNG');
   const rgba = new Uint8ClampedArray(width * height * 4);
-  // Adam7 pass geometry; for ordinary PNGs use one full-image pass.
-  const passes = interlace ? [[0,0,8,8],[4,0,8,8],[0,4,4,8],[2,0,4,4],[0,2,2,4],[1,0,2,2],[0,1,1,2]] : [[0,0,1,1]];
   let pos = 0;
   for (const [x0, y0, dx, dy] of passes) {
     const w = Math.max(0, Math.ceil((width - x0) / dx));
@@ -85,23 +101,25 @@ export function decodeApplePngData(bytes: Uint8Array): DecodedPngData {
   return { kind: 'rgba', width, height, rgba };
 }
 
-/** Convert decoded PNG data (raw RGBA pixels or standard PNG bytes) into an HTMLImageElement. */
-export async function decodedPngToImage(decoded: DecodedPngData): Promise<HTMLImageElement> {
+/** Convert decoded PNG data into a drawable browser texture on the main thread.
+ * Apple CgBI RGBA pixels are painted directly onto a canvas with no PNG re-encode. */
+export async function decodedPngToTexture(decoded: DecodedPngData): Promise<TextureSource> {
   if (decoded.kind === 'png') {
     return loadImage(new Blob([decoded.bytes], { type: 'image/png' }));
   }
-  const canvas = document.createElement('canvas'); canvas.width = decoded.width; canvas.height = decoded.height;
+  const canvas = document.createElement('canvas');
+  canvas.width = decoded.width;
+  canvas.height = decoded.height;
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas is unavailable');
   ctx.putImageData(new ImageData(decoded.rgba, decoded.width, decoded.height), 0, 0);
-  const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob(b => b ? resolve(b) : reject(new Error('Could not convert game artwork')), 'image/png'));
-  return loadImage(blob);
+  return canvas;
 }
 
-/** Decode Apple's CgBI-optimised PNG into an ordinary browser image.
+/** Decode Apple's CgBI-optimised PNG into a drawable browser texture.
  * The game stores colour bytes in premultiplied BGRA order and raw DEFLATE. */
-export async function decodeApplePng(bytes: Uint8Array): Promise<HTMLImageElement> {
-  return decodedPngToImage(decodeApplePngData(bytes));
+export async function decodeApplePng(bytes: Uint8Array): Promise<TextureSource> {
+  return decodedPngToTexture(decodeApplePngData(bytes));
 }
 
 function loadImage(blob: Blob): Promise<HTMLImageElement> {

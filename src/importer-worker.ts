@@ -12,9 +12,9 @@ interface WorkerScope {
 
 const workerScope = self as unknown as WorkerScope;
 
-workerScope.addEventListener('message', async (event) => {
+workerScope.addEventListener('message', (event) => {
   try {
-    const result = await extractIpaArchive(event.data.buffer, { encodePng: true });
+    const result = extractIpaArchive(event.data.buffer);
     workerScope.postMessage({ ok: true, result }, collectTransferables(result));
   } catch (error) {
     const message = error instanceof Error

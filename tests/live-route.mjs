@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const dir=await mkdtemp(join(tmpdir(),'harbor-live-route-'));
 try {
-  let source=await readFile('src/game.ts','utf8');
+  let source=(await readFile('src/game.ts','utf8')).replace(/\r\n/g,'\n');
   const marker='  reset();\n  render();\n  return {';
   assert.ok(source.includes(marker));
   source=source.replace(marker,`  reset();\n  render();\n  (globalThis as any).__live={level,update,reset,stopSpawns:()=>{pressure={...pressure,phase:0,threshold:1e9,spawnElapsed:-999999}},push:(s:any)=>{ships.push(s);nextId=Math.max(nextId,s.id+1)},get:()=>ships};\n  return {`);

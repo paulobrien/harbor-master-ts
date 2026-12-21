@@ -85,15 +85,16 @@ function makeSyntheticCaf(byteLength: number): Uint8Array {
 function makeLargeSyntheticIpa(): Buffer {
   const root = 'Payload/HarborMasterHD.app/';
   const texture = makeSyntheticCgbiPng(1024, 1024);
-  const caf = makeSyntheticCaf(512 * 1024);
-  const music = new Uint8Array(18 * 1024 * 1024);
+  const caf = makeSyntheticCaf(2 * 1024 * 1024);
+  const music = new Uint8Array(15 * 1024 * 1024);
   for (let i = 0; i < music.length; i += 4096) music[i] = (i >>> 12) & 255;
   return Buffer.from(zipSync({
     [`${root}hmhd0001-texture.png`]: [texture, { level: 0 }],
     [`${root}spritesTexture.png`]: [texture, { level: 0 }],
     [`${root}hmhd0001.lvl`]: strToU8(syntheticLevel),
     [`${root}HarborMasterSeagulls.mp3`]: [music, { level: 0 }],
-    [`${root}horn.caf`]: [caf, { level: 1 }],
+    [`${root}horn.caf`]: [caf, { level: 0 }],
+    [`${root}bell.caf`]: [caf, { level: 0 }],
   }));
 }
 
@@ -200,7 +201,22 @@ test('offloads large IPA decompression to a Web Worker without stalling the main
   await expect(page.getByLabel('Treasure Island harbor game')).toBeVisible();
 });
 
-test('falls back to main-thread import when the worker script fails to load', async ({ page }) => {
+test('falls back to main-thread import when the worker script fails to load during a delayed file read', async ({ page }) => {
+  await page.addInitScript(() => {
+    const origArrayBuffer = Blob.prototype.arrayBuffer;
+    let delayedOnce = false;
+    Blob.prototype.arrayBuffer = function (...args) {
+      if (!delayedOnce && this instanceof File) {
+        delayedOnce = true;
+        return new Promise((resolve, reject) => {
+          window.setTimeout(() => {
+            origArrayBuffer.apply(this, args).then(resolve, reject);
+          }, 150);
+        });
+      }
+      return origArrayBuffer.apply(this, args);
+    };
+  });
   await page.route('**/assets/importer-worker-*.js', route => route.abort('failed'));
   await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({
     status: 200, contentType: 'application/zip', body: syntheticGame(),

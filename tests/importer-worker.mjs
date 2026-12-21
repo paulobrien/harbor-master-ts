@@ -128,7 +128,7 @@ try {
   console.warn = (...args) => warnings.push(args);
   let extracted;
   try {
-    extracted = await extractIpaArchive(ipaBuf);
+    extracted = extractIpaArchive(ipaBuf);
   } finally {
     console.warn = origWarn;
   }
@@ -148,26 +148,38 @@ try {
   assert.equal(new Set(transfers).size, transfers.length, 'transfer list contains no duplicate ArrayBuffers');
   assert.ok(!transfers.includes(ipaBuf), 'transfer list never includes the source ZIP ArrayBuffer');
 
-  // Validation errors
-  await assert.rejects(
-    extractIpaArchive(strToU8('not a zip').buffer),
+  // Validation and bounded streaming limit errors
+  assert.throws(
+    () => extractIpaArchive(strToU8('not a zip').buffer),
     /Could not open this IPA\. Please select the original Harbor Master HD IPA\./,
   );
   const missingLvl = makeSyntheticIpa({ omit: 'hmhd0001.lvl' });
-  await assert.rejects(
-    extractIpaArchive(missingLvl.buffer.slice(missingLvl.byteOffset, missingLvl.byteOffset + missingLvl.byteLength)),
+  assert.throws(
+    () => extractIpaArchive(missingLvl.buffer.slice(missingLvl.byteOffset, missingLvl.byteOffset + missingLvl.byteLength)),
     /This IPA is missing hmhd0001\.lvl\. Please choose Harbor Master HD 2\.0\.1\./,
+  );
+  const oversizedLvl = zipSync({ 'Payload/App.app/hmhd0001.lvl': new Uint8Array(2 * 1024 * 1024) }, { level: 9 });
+  assert.throws(
+    () => extractIpaArchive(oversizedLvl.buffer.slice(oversizedLvl.byteOffset, oversizedLvl.byteOffset + oversizedLvl.byteLength)),
+    /exceeds the maximum allowed size/,
   );
   assert.throws(() => pcmCafToWavBytes(strToU8('bad')), /Not a CAF file/);
 
-  // 3. importIpa DOM mocks + Worker & fallback behavior
+  // 3. importIpa DOM mocks (direct canvas return from #4, no toBlob) + Worker & fallback behavior
+  let lastCanvas = null;
+  let renderedPixels = null;
   globalThis.ImageData = class { constructor(data, width, height) { Object.assign(this, { data, width, height }); } };
   globalThis.Image = class { set src(_value) { queueMicrotask(() => this.onload()); } };
   globalThis.document = {
-    createElement: () => ({
-      getContext: () => ({ putImageData: () => {} }),
-      toBlob: callback => callback(new Blob(['synthetic'], { type: 'image/png' })),
-    }),
+    createElement: () => {
+      lastCanvas = {
+        width: 0,
+        height: 0,
+        getContext: () => ({ putImageData: (data) => { renderedPixels = data; } }),
+        toBlob: () => { throw new Error('toBlob must not be called for Apple CgBI PNGs'); },
+      };
+      return lastCanvas;
+    },
   };
 
   // Size limit check
@@ -176,12 +188,17 @@ try {
 
   const makeFile = () => new File([ipaBytes], 'synthetic.ipa', { type: 'application/zip' });
 
-  // 3a. Worker undefined -> transparent main-thread fallback
+  // 3a. Worker undefined -> transparent main-thread fallback with direct canvas texture
   delete globalThis.Worker;
   console.warn = () => {};
   try {
     const assetsFallback = await importIpa(makeFile());
     assert.equal(assetsFallback.levelText, 'mapSize 1024 768\n');
+    assert.equal(assetsFallback.background, lastCanvas, 'Apple CgBI texture returns painted canvas directly');
+    assert.equal(assetsFallback.background.width, 2);
+    assert.equal(assetsFallback.background.height, 1);
+    assert.deepEqual([...renderedPixels.data], [255, 128, 64, 128, 0, 0, 0, 0]);
+    assert.ok(assetsFallback.sprites instanceof globalThis.Image, 'non-Apple PNG returns Image');
     assert.ok(assetsFallback.music instanceof Blob);
     assert.ok(assetsFallback.sounds.horn instanceof Blob);
 
@@ -190,7 +207,7 @@ try {
     const assetsCtorFallback = await importIpa(makeFile());
     assert.equal(assetsCtorFallback.levelText, 'mapSize 1024 768\n');
 
-    // 3c. Worker emits error event -> terminates and falls back to main thread
+    // 3c. Worker emits error event after postMessage -> terminates and falls back to main thread
     let terminatedOnError = false;
     let prevented = false;
     globalThis.Worker = class {
@@ -204,25 +221,85 @@ try {
     assert.equal(terminatedOnError, true, 'worker is terminated after startup error');
     assert.equal(prevented, true, 'worker error default is prevented during fallback');
 
-    // 3d. Worker succeeds with Transferable input and output
+    // 3d. Immediate worker load failure during a delayed file.arrayBuffer() read -> never hangs
+    let immediateErrorTerminated = false;
+    let immediateErrorPrevented = false;
+    let immediateErrorPostMessageCalled = false;
+    globalThis.Worker = class {
+      constructor() {
+        // Fire onerror on the next microtask before delayed file.arrayBuffer() resolves.
+        queueMicrotask(() => this.onerror?.({ preventDefault() { immediateErrorPrevented = true; } }));
+      }
+      postMessage() { immediateErrorPostMessageCalled = true; }
+      terminate() { immediateErrorTerminated = true; }
+    };
+    let arrayBufferCalls = 0;
+    const delayedFile = {
+      size: ipaBytes.byteLength,
+      arrayBuffer: () => {
+        arrayBufferCalls++;
+        const delayMs = arrayBufferCalls === 1 ? 40 : 0;
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            resolve(ipaBytes.buffer.slice(ipaBytes.byteOffset, ipaBytes.byteOffset + ipaBytes.byteLength));
+          }, delayMs);
+        });
+      },
+    };
+    const assetsDelayedFallback = await importIpa(delayedFile);
+    assert.equal(assetsDelayedFallback.levelText, 'mapSize 1024 768\n');
+    assert.equal(assetsDelayedFallback.background, lastCanvas);
+    assert.equal(immediateErrorTerminated, true, 'worker is terminated on immediate load failure');
+    assert.equal(immediateErrorPrevented, true, 'immediate worker load error default is prevented');
+    assert.equal(immediateErrorPostMessageCalled, false, 'postMessage is not called after immediate load failure');
+    // Allow the delayed first arrayBuffer timer to settle and confirm postMessage is still not called.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(immediateErrorPostMessageCalled, false, 'late arrayBuffer resolution does not post to terminated worker');
+
+    // 3e. Delayed file.arrayBuffer() rejecting after immediate worker failure -> no unhandled rejection
+    let unhandledRejection = null;
+    const onUnhandled = (reason) => { unhandledRejection = reason; };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      let rejectReadCalls = 0;
+      const lateRejectFile = {
+        size: ipaBytes.byteLength,
+        arrayBuffer: () => {
+          rejectReadCalls++;
+          if (rejectReadCalls === 1) {
+            return new Promise((_resolve, reject) => setTimeout(() => reject(new Error('late read abort')), 20));
+          }
+          return Promise.resolve(ipaBytes.buffer.slice(ipaBytes.byteOffset, ipaBytes.byteOffset + ipaBytes.byteLength));
+        },
+      };
+      const assetsLateRejectFallback = await importIpa(lateRejectFile);
+      assert.equal(assetsLateRejectFallback.levelText, 'mapSize 1024 768\n');
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.equal(unhandledRejection, null, 'late arrayBuffer rejection after fallback causes no unhandled rejection');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+
+    // 3f. Worker succeeds with Transferable input and output + direct canvas return
     let postedTransfers = null;
     let terminatedOnSuccess = false;
     globalThis.Worker = class {
       postMessage(msg, transfer) {
         postedTransfers = transfer;
-        extractIpaArchive(msg.buffer).then(result => {
-          this.onmessage?.({ data: { ok: true, result } });
-        });
+        const result = extractIpaArchive(msg.buffer);
+        queueMicrotask(() => this.onmessage?.({ data: { ok: true, result } }));
       }
       terminate() { terminatedOnSuccess = true; }
     };
     const assetsWorker = await importIpa(makeFile());
     assert.equal(assetsWorker.levelText, 'mapSize 1024 768\n');
+    assert.equal(assetsWorker.background, lastCanvas, 'worker CgBI texture paints directly onto canvas');
+    assert.ok(assetsWorker.sprites instanceof globalThis.Image);
     assert.equal(postedTransfers?.length, 1, 'archive ArrayBuffer is sent via Transferable list');
     assert.ok(postedTransfers[0] instanceof ArrayBuffer);
     assert.equal(terminatedOnSuccess, true, 'worker is terminated after successful import');
 
-    // 3e. Worker returns domain error -> propagates directly without fallback
+    // 3g. Worker returns domain / limit error -> propagates directly without fallback
     let terminatedOnDomainError = false;
     globalThis.Worker = class {
       postMessage() {
@@ -240,7 +317,7 @@ try {
     delete globalThis.Worker;
   }
 
-  console.log('PASS: Web Worker IPA extraction, Transferables, error propagation, and main-thread fallback');
+  console.log('PASS: Web Worker IPA extraction, bounded limits, direct canvas textures, Transferables, race-safe error handling, and fallback');
 } finally {
   await rm(temp, { recursive: true, force: true });
 }
