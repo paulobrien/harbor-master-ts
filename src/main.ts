@@ -20,7 +20,7 @@ const install = $<HTMLButtonElement>('#install');
 const change = $<HTMLButtonElement>('#change-file');
 const score = $<HTMLElement>('#score');
 const canvas = $<HTMLCanvasElement>('#canvas');
-const overlay = $<HTMLElement>('#overlay');
+const overlay = $<HTMLDialogElement>('#overlay');
 const overlayTitle = $<HTMLElement>('#overlay-title');
 const overlayText = $<HTMLElement>('#overlay-text');
 const resumeButton = $<HTMLButtonElement>('#resume');
@@ -31,6 +31,7 @@ const fullscreenButton = $<HTMLButtonElement>('#fullscreen');
 const fastForwardButton = $<HTMLButtonElement>('#fast-forward');
 const pauseButton = $<HTMLButtonElement>('#pause');
 const settings = $<HTMLDialogElement>('#settings');
+const welcomeSettings = $<HTMLButtonElement>('#welcome-settings');
 const musicSlider = $<HTMLInputElement>('#music-volume');
 const effectsSlider = $<HTMLInputElement>('#effects-volume');
 const autoDocking = $<HTMLInputElement>('#auto-docking');
@@ -203,6 +204,24 @@ async function load(file: File, shouldStore: boolean): Promise<boolean> {
     input.value = '';
   }
 }
+function closeOverlay() {
+  if (overlay.open) overlay.close();
+}
+function focusOverlayAction() {
+  (ended ? restartButton : resumeButton).focus();
+}
+function focusWelcomeAction() {
+  [continueShift, play, choose, welcomeSettings].find(button => !button.hidden)?.focus();
+}
+function resumeGame() {
+  if (!controller || ended) return;
+  closeOverlay();
+  isPaused = false;
+  setToggleState(pauseButton, false);
+  controller.resume();
+  void soundtrack?.play().catch(() => {});
+  pauseButton.focus();
+}
 function showPause(title: string, text: string, gameOver = false) {
   isPaused = !gameOver;
   ended = gameOver;
@@ -214,7 +233,8 @@ function showPause(title: string, text: string, gameOver = false) {
   overlayText.textContent = text + (!gameOver && saveProblem ? ' This shift could not be saved on this device.' : '');
   resumeButton.hidden = gameOver;
   restartButton.hidden = !gameOver;
-  overlay.hidden = false;
+  if (!overlay.open) overlay.showModal();
+  focusOverlayAction();
 }
 function begin(restoreShift: ShiftSave | null = null) {
   if (!assets) return;
@@ -224,7 +244,7 @@ function begin(restoreShift: ShiftSave | null = null) {
   saveProblem = false;
   welcome.hidden = true;
   screen.hidden = false;
-  overlay.hidden = true;
+  closeOverlay();
   controller?.destroy();
   soundtrack?.pause();
   soundtrack?.remove();
@@ -257,6 +277,7 @@ function begin(restoreShift: ShiftSave | null = null) {
     screen.hidden = true; welcome.hidden = false;
     setStatus('The saved shift could not be restored. You can start a new shift.');
     refreshContinue();
+    focusWelcomeAction();
     return;
   }
   isPaused = false;
@@ -264,6 +285,7 @@ function begin(restoreShift: ShiftSave | null = null) {
   controller.setEffectsVolume(effectsMuted ? 0 : effectsVolume);
   controller.setAutoDock(autoDockEnabled);
   controller.start();
+  screen.focus();
 }
 input.addEventListener('change', () => { const file = input.files?.[0]; if (file) void load(file, true); });
 choose.addEventListener('click', () => input.click());
@@ -275,16 +297,13 @@ play.addEventListener('click', () => {
 });
 continueShift.addEventListener('click', () => { if (savedShift) begin(savedShift); });
 pauseButton.addEventListener('click', () => showPause('Paused', 'The harbor can wait a moment.'));
-resumeButton.addEventListener('click', () => {
-  if (!controller) return;
-  overlay.hidden = true;
-  isPaused = false;
-  setToggleState(pauseButton, false);
-  controller.resume();
-  void soundtrack?.play().catch(() => {});
+overlay.addEventListener('cancel', event => {
+  event.preventDefault();
+  if (!ended) resumeGame();
 });
+resumeButton.addEventListener('click', resumeGame);
 restartButton.addEventListener('click', () => {
-  overlay.hidden = true;
+  closeOverlay();
   isPaused = false;
   ended = false;
   setToggleState(pauseButton, false);
@@ -293,9 +312,11 @@ restartButton.addEventListener('click', () => {
   controller?.restart();
   setFastForward(false);
   void soundtrack?.play().catch(() => {});
+  pauseButton.focus();
 });
 fastForwardButton.addEventListener('click', () => setFastForward(!fastForwardEnabled));
 $<HTMLButtonElement>('#home').addEventListener('click', () => {
+  closeOverlay();
   if (controller && !ended) { controller.pause(); persistActiveShift(); }
   controller?.destroy(); controller = undefined;
   isPaused = false;
@@ -308,6 +329,7 @@ $<HTMLButtonElement>('#home').addEventListener('click', () => {
   screen.hidden = true; welcome.hidden = false;
   refreshContinue();
   if (saveProblem) setStatus('Your shift could not be saved on this device.');
+  focusWelcomeAction();
 });
 muteButton.addEventListener('click', () => {
   muted = !muted; writePreference('harbor-muted', muted ? '1' : '0'); syncMute();
@@ -326,6 +348,9 @@ function showSettings() {
   if (controller && !isPaused && !ended) showPause('Paused', 'The harbor can wait a moment.');
   if (!settings.open) settings.showModal();
 }
+settings.addEventListener('close', () => {
+  if (overlay.open) focusOverlayAction();
+});
 function syncVolumes() {
   musicSlider.value = String(Math.round(musicVolume * 100));
   effectsSlider.value = String(Math.round(effectsVolume * 100));
@@ -350,7 +375,7 @@ autoDocking.addEventListener('change', () => {
   writePreference('harbor-auto-dock', autoDockEnabled ? '1' : '0');
   controller?.setAutoDock(autoDockEnabled);
 });
-$<HTMLButtonElement>('#welcome-settings').addEventListener('click', showSettings);
+welcomeSettings.addEventListener('click', showSettings);
 $<HTMLButtonElement>('#game-settings').addEventListener('click', showSettings);
 syncVolumes();
 function syncFullscreen() {

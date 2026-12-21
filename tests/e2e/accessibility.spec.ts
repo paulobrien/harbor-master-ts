@@ -1,6 +1,7 @@
 import { AxeBuilder } from '@axe-core/playwright';
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { syntheticGame } from './fixtures';
+import { fingerprintLevel } from '../../src/shift-save';
+import { syntheticGame, syntheticLevel } from './fixtures';
 
 async function expectReadableText(page: Page) {
   const result = await new AxeBuilder({ page }).withRules(['color-contrast']).analyze();
@@ -138,15 +139,17 @@ test('toolbar toggles expose aria-pressed, hide decorative glyphs, and stay sync
   await expect(fullscreen).toHaveAttribute('aria-pressed', 'false');
 
   await pause.click();
-  await expect(pause).toHaveAttribute('aria-pressed', 'true');
-  await expect(pause).toHaveAttribute('aria-label', 'Pause');
+  // The modal makes the toolbar inert until play resumes.
+  const pausedControl = page.locator('#pause');
+  await expect(pausedControl).toHaveAttribute('aria-pressed', 'true');
+  await expect(pausedControl).toHaveAttribute('aria-label', 'Pause');
   await page.getByRole('button', { name: 'Resume' }).click();
   await expect(pause).toHaveAttribute('aria-pressed', 'false');
 
   await pause.click();
-  await expect(pause).toHaveAttribute('aria-pressed', 'true');
+  await expect(pausedControl).toHaveAttribute('aria-pressed', 'true');
   await page.getByRole('button', { name: 'Back to harbor' }).click();
-  await expect(page.locator('#pause')).toHaveAttribute('aria-pressed', 'false');
+  await expect(pausedControl).toHaveAttribute('aria-pressed', 'false');
 });
 
 test('keyboard focus is visible on home controls and settings inputs', async ({ page }) => {
@@ -344,4 +347,120 @@ test('web app manifest allows any display orientation', async ({ request }) => {
   expect(response.ok()).toBe(true);
   const manifest = await response.json();
   expect(manifest.orientation).toBe('any');
+});
+
+test('pause overlay is a modal dialog that traps focus and restores it across Escape, settings, and home', async ({ page }) => {
+  await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({
+    status: 200, contentType: 'application/zip', body: syntheticGame(),
+  }));
+  await page.goto('/');
+  await page.getByRole('button', { name: /Play Treasure Island/ }).click();
+  await expect(page.locator('#game-screen')).toBeFocused();
+
+  const pause = page.getByRole('button', { name: 'Pause', exact: true });
+  await pause.click();
+
+  const dialog = page.getByRole('dialog', { name: 'Paused' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toHaveAccessibleDescription('The harbor can wait a moment.');
+
+  const resume = dialog.getByRole('button', { name: 'Resume' });
+  const home = dialog.getByRole('button', { name: 'Back to harbor' });
+  await expect(resume).toBeFocused();
+
+  await page.keyboard.press('Tab');
+  await expect(home).toBeFocused();
+  // Native modal <dialog> makes the rest of the page inert: further Tab presses
+  // may pass through browser chrome (document.body) before wrapping back into
+  // #overlay, and must never land on .game-bar controls.
+  const visitedIds = new Set<string>();
+  for (let step = 0; step < 8; step++) {
+    await page.keyboard.press('Tab');
+    const focused = await page.evaluate(() => {
+      const active = document.activeElement;
+      if (!active || active === document.body) return { inOverlay: true, id: '' };
+      return { inOverlay: Boolean(active.closest('#overlay')), id: active.id };
+    });
+    expect(focused.inOverlay, `Focus escaped #overlay to #${focused.id}`).toBe(true);
+    if (focused.id) visitedIds.add(focused.id);
+  }
+  expect(visitedIds).toEqual(new Set(['resume', 'home']));
+
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(pause).toBeFocused();
+  await expect(pause).toHaveAttribute('aria-pressed', 'false');
+
+  await page.getByRole('button', { name: 'Settings' }).click();
+  const settingsDialog = page.getByRole('dialog', { name: 'Settings' });
+  await expect(settingsDialog).toBeVisible();
+  await settingsDialog.getByRole('button', { name: 'Done' }).click();
+  await expect(settingsDialog).toBeHidden();
+  await expect(dialog).toBeVisible();
+  await expect(resume).toBeFocused();
+
+  await home.click();
+  await expect(dialog).toBeHidden();
+  const continueShift = page.getByRole('button', { name: /Continue shift/ });
+  await expect(continueShift).toBeVisible();
+  await expect(continueShift).toBeFocused();
+});
+
+test('game-over overlay is a modal dialog that focuses Play again and ignores Escape', async ({ page }) => {
+  await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({
+    status: 200, contentType: 'application/zip', body: syntheticGame(),
+  }));
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: /Play Treasure Island/ })).toBeVisible();
+  await page.evaluate(fingerprint => {
+    localStorage.setItem('harbor-master-saved-shift-v1', JSON.stringify({
+      version: 1, levelFingerprint: fingerprint, shiftId: 'collision-a11y',
+      score: 0, nextId: 2, elapsed: 0, spawnIn: 0, lastWarning: 0,
+      pressure: { phase: 0, phaseElapsed: 0, spawnElapsed: 0, threshold: 1 },
+      activePacing: { from: 0, interval: 9999, maxSmall: 2, maxMedium: 0, maxLarge: 0 },
+      ships: [
+        { id: 0, x: 400, y: 334, angle: 0, speed: 60, size: 0,
+          cargoType: 0, cargo: 1, state: 'sailing', path: [], dockIndex: null,
+          targetDockIndex: null, unloadTime: 0, entered: true },
+        { id: 1, x: 410, y: 334, angle: Math.PI, speed: 60, size: 0,
+          cargoType: 0, cargo: 1, state: 'sailing', path: [], dockIndex: null,
+          targetDockIndex: null, unloadTime: 0, entered: true },
+      ],
+    }));
+  }, fingerprintLevel(syntheticLevel));
+  await page.reload();
+  await page.getByRole('button', { name: /Continue shift/ }).click();
+
+  const dialog = page.getByRole('dialog', { name: 'Oh ship!' });
+  await expect(dialog).toBeVisible();
+  const description = (await page.locator('#overlay-text').textContent())?.trim() ?? '';
+  expect(description).toContain('The boats collided.');
+  await expect(dialog).toHaveAccessibleDescription(description);
+
+  const restart = dialog.getByRole('button', { name: 'Play again' });
+  const home = dialog.getByRole('button', { name: 'Back to harbor' });
+  await expect(restart).toBeFocused();
+
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeVisible();
+  await expect(restart).toBeFocused();
+
+  await page.keyboard.press('Tab');
+  await expect(home).toBeFocused();
+  const visitedIds = new Set<string>();
+  for (let step = 0; step < 8; step++) {
+    await page.keyboard.press('Tab');
+    const focused = await page.evaluate(() => {
+      const active = document.activeElement;
+      if (!active || active === document.body) return { inOverlay: true, id: '' };
+      return { inOverlay: Boolean(active.closest('#overlay')), id: active.id };
+    });
+    expect(focused.inOverlay, `Focus escaped #overlay to #${focused.id}`).toBe(true);
+    if (focused.id) visitedIds.add(focused.id);
+  }
+  expect(visitedIds).toEqual(new Set(['restart', 'home']));
+
+  await restart.click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Pause', exact: true })).toBeFocused();
 });
