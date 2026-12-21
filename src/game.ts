@@ -48,6 +48,7 @@ export interface GameController {
   destroy(): void;
   setEffectsVolume(volume: number): void;
   setAutoDock(enabled: boolean): void;
+  setCanvasCues(enabled: boolean): void;
   setFastForward(enabled: boolean): void;
   snapshot(shiftId: string): ShiftSave | null;
   restore(snapshot: ShiftSave): boolean;
@@ -258,6 +259,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
   }
   let effectsVolume = 0.65;
   let autoDockEnabled = true;
+  let canvasCuesEnabled = false;
   let fastForwardEnabled = false;
   function sound(name: string) {
     const element = audio.get(name.toLowerCase());
@@ -700,13 +702,23 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
 
   function drawPath(points: Point[], start: Point, valid: boolean) {
     if (!points.length) return;
-    const end = points[points.length - 1];
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(start.x, start.y);
     for (const p of points) ctx.lineTo(p.x, p.y);
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
+    if (!canvasCuesEnabled) {
+      // cBoat::drawPath uses a continuous translucent blue line for routes
+      // ending at a dock or map edge, and an opaque red line otherwise.
+      ctx.strokeStyle = valid ? 'rgba(166, 196, 227, .4)' : 'rgb(217, 85, 77)';
+      ctx.lineWidth = valid ? 4 : 3;
+      ctx.setLineDash(SOLID_DASH);
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
+    const end = points[points.length - 1];
     // Dark casing stroke ensures >= 3:1 boundary contrast over ocean water.
     ctx.strokeStyle = ROUTE_CASING_COLOR;
     ctx.lineWidth = valid ? 7 : 6;
@@ -835,7 +847,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
       ctx.beginPath(); ctx.ellipse(0, 0, length / 2, height / 2, 0, 0, Math.PI * 2); ctx.fill();
     }
     ctx.shadowColor = 'transparent';
-    if (!routed) {
+    if (canvasCuesEnabled && !routed) {
       // Non-color unrouted marker so unrouted and routed boats do not rely solely on red vs. grey hulls.
       ctx.save();
       ctx.beginPath();
@@ -866,7 +878,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
           ctx.fillStyle = CARGO_FALLBACK_COLORS[type] ?? '#56ccf2';
           ctx.fillRect(x - 3.5, -5, 7, 10);
         }
-        drawCargoSymbol(x, 0, type, 3.2, 1.5);
+        if (canvasCuesEnabled) drawCargoSymbol(x, 0, type, 3.2, 1.5);
       }
     }
     ctx.restore();
@@ -879,7 +891,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
     } else {
       ctx.fillStyle = '#147aa4'; ctx.fillRect(0, 0, level.width, level.height);
     }
-    drawDocks();
+    if (canvasCuesEnabled) drawDocks();
     for (const ship of ships) {
       if (![...routes.values()].some(route => route.ship === ship)) drawPath(ship.path, ship, routeIsValid(ship, ship.path));
     }
@@ -1102,6 +1114,7 @@ export function createGame(canvas: HTMLCanvasElement, assets: GameAssets, callba
     restart() { pause(); reset(); render(); resume(); },
     setEffectsVolume(volume: number) { effectsVolume = clamp(volume, 0, 1); },
     setAutoDock(enabled: boolean) { autoDockEnabled = enabled; },
+    setCanvasCues(enabled: boolean) { canvasCuesEnabled = enabled; if (!destroyed) render(); },
     setFastForward(enabled: boolean) { fastForwardEnabled = enabled; },
     snapshot,
     restore,

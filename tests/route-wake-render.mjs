@@ -1,4 +1,4 @@
-// Synthetic checks for the route and wake appearance; no original game files.
+// Synthetic checks for the route and wake appearance in default and high-contrast cue modes; no original game files.
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 import { readFile, mkdtemp, rm } from 'node:fs/promises';
@@ -47,74 +47,16 @@ try {
     path:[{x:900,y:68}],dock:null,targetDock:test.level.docks[0],unloadTime:0,entered:true};
   test.pushShip(boat);
 
-  const shapeOf = strokeOps => {
-    if (strokeOps.some(o => o.op === 'arc')) return 'circle';
-    const lines = strokeOps.filter(o => o.op === 'lineTo').length;
-    if (lines === 3) return 'triangle';
-    if (lines === 4) return 'square';
-    return 'other';
-  };
-  const unroutedMarkers = () => strokes.filter(s => s.ops.some(o => o.op === 'ellipse') && s.dash.length === 2);
-
+  // --- Default mode (classic continuous blue/red routes, no extra dock/hull/crate markings) ---
+  const summary = list => list.map(({color, width, dash}) => ({color, width, dash}));
   strokes.length = 0;
   test.render();
-  const validLineStrokes = strokes.filter(s => s.ops[0]?.op === 'moveTo' && s.ops[0].x === 100 && s.ops[0].y === 100);
-  assert.deepEqual(validLineStrokes.map(({color, width, dash}) => ({color, width, dash})), [
-    {color:'#092b35', width:7, dash:[]},
-    {color:'#ffffff', width:3.5, dash:[]},
-  ], 'a valid route uses a dark casing under a solid high-contrast white stroke');
-  const validRing = strokes.filter(s => s.ops[0]?.op === 'arc' && s.ops[0].x === 900 && s.ops[0].y === 68 && s.ops[0].r === 7);
-  assert.deepEqual(validRing.map(({color, width, dash}) => ({color, width, dash})), [
-    {color:'#092b35', width:5, dash:[]},
-    {color:'#ffffff', width:2.5, dash:[]},
-  ], 'a valid route ends with a dark-cased solid endpoint ring');
-  assert.equal(unroutedMarkers().length, 0, 'a validly routed boat does not show the unrouted marker');
-
+  assert.deepEqual(summary(strokes), [{color:'rgba(166, 196, 227, .4)',width:4,dash:[]}], 'a valid route is one continuous translucent line by default');
   boat.path = [{x:300,y:100}];
   boat.targetDock = null;
   strokes.length = 0;
   test.render();
-  const invalidLineStrokes = strokes.filter(s => s.ops[0]?.op === 'moveTo' && s.ops[0].x === 100 && s.ops[0].y === 100);
-  assert.deepEqual(invalidLineStrokes.map(({color, width, dash}) => ({color, width, dash})), [
-    {color:'#092b35', width:6, dash:[]},
-    {color:'#ff8b82', width:3, dash:[10, 8]},
-  ], 'an invalid route uses a dark casing under a dashed inner stroke');
-  const invalidCross = strokes.filter(s => s.ops.filter(o => o.op === 'moveTo').length === 2 && s.ops[0].x === 294 && s.ops[0].y === 94);
-  assert.deepEqual(invalidCross.map(({color, width, dash}) => ({color, width, dash})), [
-    {color:'#092b35', width:5, dash:[]},
-    {color:'#ff8b82', width:2.5, dash:[]},
-  ], 'an invalid route ends with a dark-cased endpoint cross');
-  assert.equal(unroutedMarkers().length, 1, 'an unrouted sailing boat shows a dashed non-color hull marker');
-  assert.deepEqual(unroutedMarkers()[0].dash, [5, 4]);
-
-  boat.state = 'docking';
-  strokes.length = 0;
-  test.render();
-  assert.equal(unroutedMarkers().length, 0, 'the unrouted marker disappears once the boat docks');
-  boat.state = 'sailing';
-
-  // Verify matching geometric symbols for cargo types 0, 1, 2 on docks and crates in both sprite and fallback modes.
-  for (const loaded of [true, false]) {
-    sprites.complete = loaded;
-    sprites.naturalWidth = loaded ? 512 : 0;
-    for (const [cargoType, expectedShape] of [[0, 'circle'], [1, 'triangle'], [2, 'square']]) {
-      boat.cargoType = cargoType;
-      boat.cargo = 1;
-      boat.path = [];
-      boat.targetDock = null;
-      strokes.length = 0;
-      test.render();
-      const dock = test.level.docks[cargoType];
-      const dockSymbol = strokes.find(s => s.width === 2 && s.color === '#092b35' && s.ops.every(o => (o.x === undefined || Math.abs(o.x - dock.x) < 10) && (o.y === undefined || Math.abs(o.y - dock.y) < 10)) && (!s.ops[0] || s.ops[0].r !== 11));
-      const crateSymbol = strokes.find(s => s.width === 1.5 && s.color === '#092b35');
-      assert.equal(shapeOf(dockSymbol.ops), expectedShape, `dock cargo ${cargoType} renders ${expectedShape} (sprites=${loaded})`);
-      assert.equal(shapeOf(crateSymbol.ops), expectedShape, `crate cargo ${cargoType} renders ${expectedShape} (sprites=${loaded})`);
-      assert.equal(unroutedMarkers().length, 1, `unrouted marker renders in ${loaded ? 'sprite' : 'fallback'} mode`);
-    }
-  }
-  sprites.complete = true;
-  sprites.naturalWidth = 512;
-  boat.cargoType = 0;
+  assert.deepEqual(summary(strokes), [{color:'rgb(217, 85, 77)',width:3,dash:[]}], 'an unfinished route is one continuous red line by default');
 
   boat.path = [];
   test.update(.16);
@@ -159,12 +101,9 @@ try {
   strokes.length = 0;
   test.render();
   assert.deepEqual(flashes()[0].args.slice(5), [852,20,96,96], 'a matching dock receives a centred flash');
-  const acceptedLine = strokes.filter(s => s.ops[0]?.op === 'moveTo' && s.ops[0].x === 100 && s.ops[0].y === 100);
-  assert.deepEqual(acceptedLine.map(({color, dash}) => ({color, dash})), [
-    {color:'#092b35', dash:[]},
-    {color:'#ffffff', dash:[]},
-  ], 'an accepted dock target switches the route to the solid high-contrast style');
+  assert.equal(strokes[0].color,'rgba(166, 196, 227, .4)', 'an accepted dock target changes the route to the original valid colour');
   assert.deepEqual(boat.path.at(-1),{x:900,y:68}, 'the displayed route ends at the dock center');
+  events.pointerup(pointer(890,68));
   test.update(.1);
   images.length = 0;
   test.render();
@@ -174,8 +113,89 @@ try {
   images.length = 0;
   test.render();
   assert.equal(flashes().length, 0, 'the dock flash disappears after 0.375 seconds');
+
+  // --- Opt-in high-contrast canvas cues mode ---
+  const shapeOf = strokeOps => {
+    if (strokeOps.some(o => o.op === 'arc')) return 'circle';
+    const lines = strokeOps.filter(o => o.op === 'lineTo').length;
+    if (lines === 3) return 'triangle';
+    if (lines === 4) return 'square';
+    return 'other';
+  };
+  const unroutedMarkers = () => strokes.filter(s => s.ops.some(o => o.op === 'ellipse') && s.dash.length === 2);
+
+  boat.x = 100; boat.y = 100;
+  boat.path = [{x:900,y:68}];
+  boat.targetDock = test.level.docks[0];
+  strokes.length = 0;
+  game.setCanvasCues(true);
+  const validLineStrokes = strokes.filter(s => s.ops[0]?.op === 'moveTo' && s.ops[0].x === 100 && s.ops[0].y === 100);
+  assert.deepEqual(summary(validLineStrokes), [
+    {color:'#092b35', width:7, dash:[]},
+    {color:'#ffffff', width:3.5, dash:[]},
+  ], 'high-contrast mode renders a valid route with a dark casing under a solid white stroke');
+  const validRing = strokes.filter(s => s.ops[0]?.op === 'arc' && s.ops[0].x === 900 && s.ops[0].y === 68 && s.ops[0].r === 7);
+  assert.deepEqual(summary(validRing), [
+    {color:'#092b35', width:5, dash:[]},
+    {color:'#ffffff', width:2.5, dash:[]},
+  ], 'high-contrast mode ends a valid route with a dark-cased solid endpoint ring');
+  assert.equal(unroutedMarkers().length, 0, 'a validly routed boat does not show the unrouted marker');
+
+  boat.path = [{x:300,y:100}];
+  boat.targetDock = null;
+  strokes.length = 0;
+  test.render();
+  const invalidLineStrokes = strokes.filter(s => s.ops[0]?.op === 'moveTo' && s.ops[0].x === 100 && s.ops[0].y === 100);
+  assert.deepEqual(summary(invalidLineStrokes), [
+    {color:'#092b35', width:6, dash:[]},
+    {color:'#ff8b82', width:3, dash:[10, 8]},
+  ], 'high-contrast mode renders an invalid route with a dark casing under a dashed inner stroke');
+  const invalidCross = strokes.filter(s => s.ops.filter(o => o.op === 'moveTo').length === 2 && s.ops[0].x === 294 && s.ops[0].y === 94);
+  assert.deepEqual(summary(invalidCross), [
+    {color:'#092b35', width:5, dash:[]},
+    {color:'#ff8b82', width:2.5, dash:[]},
+  ], 'high-contrast mode ends an invalid route with a dark-cased endpoint cross');
+  assert.equal(unroutedMarkers().length, 1, 'an unrouted sailing boat shows a dashed non-color hull marker');
+  assert.deepEqual(unroutedMarkers()[0].dash, [5, 4]);
+
+  boat.state = 'docking';
+  strokes.length = 0;
+  test.render();
+  assert.equal(unroutedMarkers().length, 0, 'the unrouted marker disappears once the boat docks');
+  boat.state = 'sailing';
+
+  // Verify matching geometric symbols for cargo types 0, 1, 2 on docks and crates in both sprite and fallback modes.
+  for (const loaded of [true, false]) {
+    sprites.complete = loaded;
+    sprites.naturalWidth = loaded ? 512 : 0;
+    for (const [cargoType, expectedShape] of [[0, 'circle'], [1, 'triangle'], [2, 'square']]) {
+      boat.cargoType = cargoType;
+      boat.cargo = 1;
+      boat.path = [];
+      boat.targetDock = null;
+      strokes.length = 0;
+      test.render();
+      const dock = test.level.docks[cargoType];
+      const dockSymbol = strokes.find(s => s.width === 2 && s.color === '#092b35' && s.ops.every(o => (o.x === undefined || Math.abs(o.x - dock.x) < 10) && (o.y === undefined || Math.abs(o.y - dock.y) < 10)) && (!s.ops[0] || s.ops[0].r !== 11));
+      const crateSymbol = strokes.find(s => s.width === 1.5 && s.color === '#092b35');
+      assert.equal(shapeOf(dockSymbol.ops), expectedShape, `dock cargo ${cargoType} renders ${expectedShape} (sprites=${loaded})`);
+      assert.equal(shapeOf(crateSymbol.ops), expectedShape, `crate cargo ${cargoType} renders ${expectedShape} (sprites=${loaded})`);
+      assert.equal(unroutedMarkers().length, 1, `unrouted marker renders in ${loaded ? 'sprite' : 'fallback'} mode`);
+    }
+  }
+  sprites.complete = true;
+  sprites.naturalWidth = 512;
+  boat.cargoType = 0;
+
+  // Disabling high-contrast canvas cues restores the default continuous route and removes overlay markings.
+  boat.path = [{x:900,y:68}];
+  boat.targetDock = test.level.docks[0];
+  strokes.length = 0;
+  game.setCanvasCues(false);
+  assert.deepEqual(summary(strokes), [{color:'rgba(166, 196, 227, .4)',width:4,dash:[]}], 'disabling canvas cues restores the original continuous route with no extra overlays');
+
   game.destroy();
-  console.log('PASS: high-contrast routes, geometric cargo/dock symbols, unrouted hull cues, wakes, and feedback flashes');
+  console.log('PASS: default continuous routes/wakes/flashes and opt-in high-contrast canvas cues');
 } finally {
   await rm(dir, {recursive:true,force:true});
 }

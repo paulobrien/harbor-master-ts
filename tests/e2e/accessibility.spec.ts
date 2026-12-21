@@ -1,6 +1,7 @@
 import { AxeBuilder } from '@axe-core/playwright';
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { syntheticGame } from './fixtures';
+import { fingerprintLevel } from '../../src/shift-save';
+import { syntheticGame, syntheticLevel } from './fixtures';
 
 async function expectReadableText(page: Page) {
   const result = await new AxeBuilder({ page }).withRules(['color-contrast']).analyze();
@@ -227,4 +228,61 @@ test('outline and toolbar icon button boundaries meet 3:1 non-text contrast', as
   expect(restartMetrics.borderWidth).toBeGreaterThanOrEqual(1);
   expect(restartMetrics.borderContrast).toBeGreaterThanOrEqual(3);
   expect(restartMetrics.glyphContrast).toBeGreaterThanOrEqual(4.5);
+});
+
+test('high-contrast canvas cues option defaults to off, persists, and toggles canvas markings', async ({ page }) => {
+  await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({
+    status: 200, contentType: 'application/zip', body: syntheticGame(),
+  }));
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: /Play Treasure Island/ })).toBeVisible();
+
+  await page.getByRole('button', { name: /Settings/ }).focus();
+  await page.keyboard.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Settings' });
+  await expect(dialog).toBeVisible();
+  const toggle = page.getByLabel('High-contrast canvas cues');
+  await expect(toggle).not.toBeChecked();
+  await toggle.focus();
+  await expectFocus(toggle, '.settings-dialog');
+  await page.getByRole('button', { name: 'Done' }).click();
+
+  // Seed a stationary boat with an unfinished route so the canvas frame is deterministic.
+  await page.evaluate(fingerprint => {
+    localStorage.setItem('harbor-auto-dock', '0');
+    localStorage.setItem('harbor-master-saved-shift-v1', JSON.stringify({
+      version: 1, levelFingerprint: fingerprint, shiftId: 'canvas-cues-check',
+      score: 0, nextId: 1, elapsed: 0, spawnIn: 0, lastWarning: 0,
+      pressure: { phase: 0, phaseElapsed: 0, spawnElapsed: 0, threshold: 0.25 },
+      activePacing: { from: 0, interval: 9999, maxSmall: 1, maxMedium: 0, maxLarge: 0 },
+      ships: [{ id: 0, x: 430, y: 334, angle: 0, speed: 0, size: 0,
+        cargoType: 0, cargo: 1, state: 'sailing', path: [{ x: 480, y: 334 }], dockIndex: null,
+        targetDockIndex: null, unloadTime: 0, entered: true }],
+    }));
+  }, fingerprintLevel(syntheticLevel));
+  await page.reload();
+  await page.getByRole('button', { name: /Continue shift/ }).click();
+  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+  const canvasDataUrl = () => page.locator('#canvas').evaluate(el => (el as HTMLCanvasElement).toDataURL());
+  const defaultFrame = await canvasDataUrl();
+
+  // Enable High-contrast canvas cues from the game toolbar settings button.
+  await page.getByRole('button', { name: 'Settings' }).click();
+  await toggle.check();
+  await expect(toggle).toBeChecked();
+  await page.getByRole('button', { name: 'Done' }).click();
+  expect(await page.evaluate(() => localStorage.getItem('harbor-canvas-cues'))).toBe('1');
+  const cuesFrame = await canvasDataUrl();
+  expect(cuesFrame).not.toBe(defaultFrame);
+
+  // Confirm the setting persists across reload and disabling restores the default frame.
+  await page.reload();
+  await page.getByRole('button', { name: /Settings/ }).click();
+  await expect(toggle).toBeChecked();
+  await toggle.uncheck();
+  await page.getByRole('button', { name: 'Done' }).click();
+  expect(await page.evaluate(() => localStorage.getItem('harbor-canvas-cues'))).toBe('0');
+  await page.getByRole('button', { name: /Continue shift/ }).click();
+  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+  expect(await canvasDataUrl()).toBe(defaultFrame);
 });

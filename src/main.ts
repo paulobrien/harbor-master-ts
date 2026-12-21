@@ -31,6 +31,7 @@ const settings = $<HTMLDialogElement>('#settings');
 const musicSlider = $<HTMLInputElement>('#music-volume');
 const effectsSlider = $<HTMLInputElement>('#effects-volume');
 const autoDocking = $<HTMLInputElement>('#auto-docking');
+const canvasCues = $<HTMLInputElement>('#canvas-cues');
 // Accessing localStorage itself can throw, not just its methods. Keep the
 // game usable and let persistence helpers report failed writes accurately.
 function storageUnavailable() {
@@ -62,6 +63,7 @@ function savedVolume(key: string, fallback: number): number {
 let musicVolume = savedVolume('harbor-music-volume', .55);
 let effectsVolume = savedVolume('harbor-effects-volume', .65);
 let autoDockEnabled = readPreference('harbor-auto-dock') !== '0';
+let canvasCuesEnabled = readPreference('harbor-canvas-cues') === '1';
 let fastForwardEnabled = false;
 function setFastForward(enabled: boolean) {
   fastForwardEnabled = enabled;
@@ -243,6 +245,7 @@ function begin(restoreShift: ShiftSave | null = null) {
   ended = false;
   controller.setEffectsVolume(effectsMuted ? 0 : effectsVolume);
   controller.setAutoDock(autoDockEnabled);
+  controller.setCanvasCues(canvasCuesEnabled);
   controller.start();
 }
 input.addEventListener('change', () => { const file = input.files?.[0]; if (file) void load(file, true); });
@@ -325,6 +328,12 @@ autoDocking.addEventListener('change', () => {
   autoDockEnabled = autoDocking.checked;
   writePreference('harbor-auto-dock', autoDockEnabled ? '1' : '0');
   controller?.setAutoDock(autoDockEnabled);
+});
+canvasCues.checked = canvasCuesEnabled;
+canvasCues.addEventListener('change', () => {
+  canvasCuesEnabled = canvasCues.checked;
+  writePreference('harbor-canvas-cues', canvasCuesEnabled ? '1' : '0');
+  controller?.setCanvasCues(canvasCuesEnabled);
 });
 $<HTMLButtonElement>('#welcome-settings').addEventListener('click', showSettings);
 $<HTMLButtonElement>('#game-settings').addEventListener('click', showSettings);
