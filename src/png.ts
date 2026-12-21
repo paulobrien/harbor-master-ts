@@ -1,4 +1,4 @@
-import { inflateSync } from 'fflate';
+import { Inflate } from 'fflate';
 
 /** Decode Apple's CgBI-optimised PNG into an ordinary browser image.
  * The game stores colour bytes in premultiplied BGRA order and raw DEFLATE. */
@@ -15,6 +15,7 @@ export async function decodeApplePng(bytes: Uint8Array): Promise<HTMLImageElemen
     const start = off + 8;
     if (type === 'CgBI') apple = true;
     if (type === 'IHDR') {
+      if (len < 13) throw new Error('Invalid PNG image');
       width = view.getUint32(start); height = view.getUint32(start + 4);
       depth = bytes[start + 8]; colour = bytes[start + 9]; interlace = bytes[start + 12];
     } else if (type === 'IDAT') chunks.push(bytes.subarray(start, start + len));
@@ -26,13 +27,30 @@ export async function decodeApplePng(bytes: Uint8Array): Promise<HTMLImageElemen
   if (depth !== 8 || colour !== 6 || (interlace !== 0 && interlace !== 1)) {
     throw new Error('Unsupported Apple PNG colour format');
   }
+  // Adam7 pass geometry; for ordinary PNGs use one full-image pass.
+  const passes = interlace ? [[0,0,8,8],[4,0,8,8],[0,4,4,8],[2,0,4,4],[0,2,2,4],[1,0,2,2],[0,1,1,2]] : [[0,0,1,1]];
+  let expectedBytes = 0;
+  for (const [x0, y0, dx, dy] of passes) {
+    const w = Math.max(0, Math.ceil((width - x0) / dx));
+    const h = Math.max(0, Math.ceil((height - y0) / dy));
+    if (w && h) expectedBytes += h * (1 + w * 4);
+  }
   const total = chunks.reduce((n, chunk) => n + chunk.length, 0);
   const compressed = new Uint8Array(total); let chunkOffset = 0;
   for (const chunk of chunks) { compressed.set(chunk, chunkOffset); chunkOffset += chunk.length; }
-  const decoded = inflateSync(compressed);
+  const decoded = new Uint8Array(expectedBytes);
+  let written = 0;
+  const inflater = new Inflate(chunk => {
+    if (written + chunk.length > expectedBytes) throw new Error('Apple PNG exceeds expected size');
+    decoded.set(chunk, written);
+    written += chunk.length;
+  });
+  for (let offset = 0; offset < compressed.length; offset += 256) {
+    const end = Math.min(offset + 256, compressed.length);
+    inflater.push(compressed.subarray(offset, end), end === compressed.length);
+  }
+  if (written < expectedBytes) throw new Error('Incomplete Apple PNG');
   const rgba = new Uint8ClampedArray(width * height * 4);
-  // Adam7 pass geometry; for ordinary PNGs use one full-image pass.
-  const passes = interlace ? [[0,0,8,8],[4,0,8,8],[0,4,4,8],[2,0,4,4],[0,2,2,4],[1,0,2,2],[0,1,1,2]] : [[0,0,1,1]];
   let pos = 0;
   for (const [x0, y0, dx, dy] of passes) {
     const w = Math.max(0, Math.ceil((width - x0) / dx));
