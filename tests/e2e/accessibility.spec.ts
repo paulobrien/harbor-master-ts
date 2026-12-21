@@ -156,3 +156,114 @@ test('home actions and game controls remain within narrow viewports', async ({ p
   await page.getByRole('button', { name: 'Pause', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Paused' })).toBeVisible();
 });
+
+test('pause overlay scrolls vertically at 320x256 without horizontal overflow', async ({ page }) => {
+  await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({
+    status: 200, contentType: 'application/zip', body: syntheticGame(),
+  }));
+  await page.setViewportSize({ width: 320, height: 256 });
+  await page.goto('/');
+  await page.getByRole('button', { name: /Play Treasure Island/ }).click();
+  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+
+  const overlay = page.locator('#overlay');
+  await expect(overlay).toBeVisible();
+  const title = page.getByRole('heading', { name: 'Paused' });
+  await expect(title).toBeVisible();
+
+  const initialMetrics = await overlay.evaluate(element => {
+    const titleRect = document.querySelector('#overlay-title')!.getBoundingClientRect();
+    const overlayRect = element.getBoundingClientRect();
+    return {
+      scrollHeight: element.scrollHeight,
+      clientHeight: element.clientHeight,
+      docScrollWidth: document.documentElement.scrollWidth,
+      docClientWidth: document.documentElement.clientWidth,
+      titleTop: titleRect.top,
+      overlayTop: overlayRect.top,
+    };
+  });
+  expect(initialMetrics.scrollHeight).toBeGreaterThan(initialMetrics.clientHeight);
+  expect(initialMetrics.docScrollWidth).toBeLessThanOrEqual(initialMetrics.docClientWidth);
+  expect(initialMetrics.titleTop).toBeGreaterThanOrEqual(initialMetrics.overlayTop - 1);
+
+  const home = page.getByRole('button', { name: 'Back to harbor' });
+  await home.focus();
+  await home.scrollIntoViewIfNeeded();
+  await expect(home).toBeFocused();
+
+  const homeMetrics = await overlay.evaluate(element => {
+    const homeRect = document.querySelector('#home')!.getBoundingClientRect();
+    const overlayRect = element.getBoundingClientRect();
+    return {
+      scrollTop: element.scrollTop,
+      homeTop: homeRect.top,
+      homeBottom: homeRect.bottom,
+      overlayTop: overlayRect.top,
+      overlayBottom: overlayRect.bottom,
+      docScrollWidth: document.documentElement.scrollWidth,
+      docClientWidth: document.documentElement.clientWidth,
+    };
+  });
+  expect(homeMetrics.scrollTop).toBeGreaterThan(0);
+  expect(homeMetrics.homeTop).toBeGreaterThanOrEqual(homeMetrics.overlayTop - 1);
+  expect(homeMetrics.homeBottom).toBeLessThanOrEqual(homeMetrics.overlayBottom + 1);
+  expect(homeMetrics.docScrollWidth).toBeLessThanOrEqual(homeMetrics.docClientWidth);
+
+  await home.click();
+  await expect(page.getByRole('button', { name: /Play Treasure Island|Continue shift/ })).toBeVisible();
+});
+
+test('game hint expands without clipping under WCAG 1.4.12 text-spacing overrides', async ({ page }) => {
+  await page.route('**/game/harbor-hd-assets.zip', route => route.fulfill({
+    status: 200, contentType: 'application/zip', body: syntheticGame(),
+  }));
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.goto('/');
+  await page.getByRole('button', { name: /Play Treasure Island/ }).click();
+
+  await page.addStyleTag({
+    content: `
+      * {
+        line-height: 1.5 !important;
+        letter-spacing: 0.12em !important;
+        word-spacing: 0.16em !important;
+      }
+      p {
+        margin-bottom: 2em !important;
+      }
+    `,
+  });
+
+  const hint = page.locator('.game-hint');
+  await expect(hint).toBeVisible();
+  await expect(hint).toContainText('Draw a route from a boat to a matching dock');
+
+  const metrics = await hint.evaluate(element => {
+    const hintRect = element.getBoundingClientRect();
+    const spanRect = element.querySelector('span')!.getBoundingClientRect();
+    return {
+      scrollHeight: element.scrollHeight,
+      clientHeight: element.clientHeight,
+      hintTop: hintRect.top,
+      hintBottom: hintRect.bottom,
+      spanTop: spanRect.top,
+      spanBottom: spanRect.bottom,
+      viewportHeight: window.innerHeight,
+      docScrollWidth: document.documentElement.scrollWidth,
+      docClientWidth: document.documentElement.clientWidth,
+    };
+  });
+  expect(metrics.scrollHeight).toBeLessThanOrEqual(metrics.clientHeight);
+  expect(metrics.spanTop).toBeGreaterThanOrEqual(metrics.hintTop - 1);
+  expect(metrics.spanBottom).toBeLessThanOrEqual(metrics.hintBottom + 1);
+  expect(metrics.hintBottom).toBeLessThanOrEqual(metrics.viewportHeight + 1);
+  expect(metrics.docScrollWidth).toBeLessThanOrEqual(metrics.docClientWidth);
+});
+
+test('web app manifest allows any display orientation', async ({ request }) => {
+  const response = await request.get('/manifest.webmanifest');
+  expect(response.ok()).toBe(true);
+  const manifest = await response.json();
+  expect(manifest.orientation).toBe('any');
+});
